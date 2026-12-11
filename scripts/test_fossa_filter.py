@@ -144,6 +144,34 @@ def test_quinn_proto_unnamed_on_patched_revision_filtered():
     assert rc == 0, f"Expected 0, got {rc}: {out}"
 
 
+def test_quinn_proto_nvd_range_with_no_safe_version_filtered():
+    """CVE-2026-142232 is the gapped-frame flood 0.11.19 already rejects."""
+    issues = [
+        {
+            "revisionId": "cargo+quinn-proto$0.11.19",
+            "type": "vulnerability",
+            "cve": "CVE-2026-142232",
+            "fixedIn": "NO_SAFE_VERSION",
+        },
+    ]
+    rc, out = run_filter(issues)
+    assert rc == 0, f"Expected 0, got {rc}: {out}"
+
+
+def test_quinn_proto_unknown_cve_with_no_safe_version_not_filtered():
+    issues = [
+        {
+            "revisionId": "cargo+quinn-proto$0.11.19",
+            "type": "vulnerability",
+            "cve": "CVE-2099-0002",
+            "fixedIn": "NO_SAFE_VERSION",
+        },
+    ]
+    rc, out = run_filter(issues)
+    assert rc == 1, f"Expected 1, got {rc}: {out}"
+    assert "CVE-2099-0002" in out
+
+
 def test_quinn_proto_unknown_cve_not_filtered():
     issues = [
         {

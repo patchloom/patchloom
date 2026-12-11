@@ -44,11 +44,14 @@ Documented false positives
    Every published RustSec advisory for quinn-proto is fixed in 0.11.19.
    cargo audit and the OSV query for that version report nothing.
    FOSSA still emits type=vulnerability for the locked 0.11.19 revision
-   (first seen on main on 2026-12-11). Ignore that row when the locked
-   revision is at least 0.11.19, fixedIn is absent or not newer than the
-   lock, and the CVE is either absent or one of the patched IDs below.
-   A named advisory outside that set, or a fixedIn newer than the lock,
-   still fails.
+   (first seen on main on 2026-12-11). The row it reports is
+   CVE-2026-142232 with fixedIn NO_SAFE_VERSION. That record describes
+   the gapped one-byte STREAM flood. quinn-proto 0.11.19 already rejects
+   it: Assembler::insert compacts past COMPACT_THRESHOLD and returns
+   TooManyChunks above MAX_CHUNKS (1024). RustSec does not list the CVE.
+   Ignore that row, and the older advisories fixed by 0.11.19, when the
+   lock is at least 0.11.19 and fixedIn is absent, unversioned, or not
+   newer than the lock. Any other advisory id still fails.
 """
 
 import json
@@ -108,7 +111,16 @@ PATCHED_QUINN_ADVISORIES = {
     "RUSTSEC-2026-0343",
     "RUSTSEC-2026-0523",
     "RUSTSEC-2026-0524",
+    # NVD says this affects every release through 0.11.19 and names no fix.
+    # The 0.11.19 assembler already rejects that gapped one-byte flood:
+    # insert() compacts past COMPACT_THRESHOLD and returns TooManyChunks
+    # above MAX_CHUNKS (1024). RustSec does not list the CVE. cargo audit
+    # does not fail on it.
+    "CVE-2026-142232",
+    "GHSA-rj33-whww-mr5c",
 }
+
+PATCHED_QUINN_ADVISORIES_FOLDED = {item.casefold() for item in PATCHED_QUINN_ADVISORIES}
 
 # Lockfile line that contains every advisory above.
 QUINN_PATCHED_AT = (0, 11, 19)
@@ -150,7 +162,7 @@ def quinn_vulnerability_already_patched(pkg: str, issue: dict) -> bool:
     fixed = parse_version(fixed_raw) if fixed_raw else None
     if fixed is not None and fixed > locked:
         return False
-    if cve and cve not in PATCHED_QUINN_ADVISORIES:
+    if cve and cve.casefold() not in PATCHED_QUINN_ADVISORIES_FOLDED:
         return False
     # An unparseable fixedIn with no advisory id is not evidence of a lag.
     if fixed_raw and fixed is None and not cve:
