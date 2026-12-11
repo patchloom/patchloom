@@ -8,6 +8,7 @@ on:
     paths:
       - 'Cargo.*'
       - 'src/**'
+      - 'scripts/fossa-filter.py'
       - '.github/workflows/fossa.yml'
   workflow_dispatch:
 
