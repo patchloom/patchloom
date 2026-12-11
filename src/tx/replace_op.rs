@@ -627,7 +627,7 @@ pub(crate) fn execute_replace_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow
                 .unwrap_or(path.as_path())
                 .to_string_lossy()
                 .replace('\\', "/");
-            enforce_expected_sha256(&rel, tx)?;
+            enforce_expected_sha256(&rel, tx, false)?;
         }
 
         for file_path in candidate_paths {

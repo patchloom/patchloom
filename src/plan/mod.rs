@@ -71,8 +71,8 @@ pub struct Plan {
     pub agent_preset: bool,
     /// Keys are paths as written, mapped to lowercase sha256 hex of that
     /// file's current bytes. Glob-expanded files and directory tidy children
-    /// are checked when the key is that file; mismatch is `error_kind: stale`
-    /// and nothing is written (#2617).
+    /// are checked when the key is that file. Entry-mode paths hash a symlink
+    /// as the link text. Mismatch is `error_kind: stale` (#2617).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_sha256: Option<std::collections::BTreeMap<String, String>>,
 }

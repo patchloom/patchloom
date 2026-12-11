@@ -908,7 +908,7 @@ fn splice_flat(
             let rewritten = if span.end - span.start == 1 && !new_s.contains('\n') {
                 replace_env_value(&lines[span.start], &new_s)
             } else {
-                format!("{key}={}", quote_if_needed(&new_s))
+                rewrite_env_span(lines, span, &new_s)
             };
             range_edits.push((span.start, span.end, vec![rewritten]));
         } else {
@@ -931,6 +931,53 @@ fn splice_flat(
     }
     lines.extend(appends);
     Some(())
+}
+
+/// Multiline span, or a new value that itself contains a newline.
+/// Keep the indent, the `export` prefix, and the trailing `#` comment.
+fn rewrite_env_span(lines: &[String], span: &EnvSpan, new_s: &str) -> String {
+    let first = &lines[span.start];
+    let indent_len = first.len() - first.trim_start().len();
+    let prefix = &first[..indent_len];
+    let rest = first.trim_start();
+    let export = if rest.starts_with("export ") {
+        "export "
+    } else {
+        ""
+    };
+    let work = rest.strip_prefix("export ").unwrap_or(rest);
+    let eq = work.find('=').unwrap_or(work.len());
+    let key_token = work[..eq].trim_end();
+    let comment = env_span_comment(lines, span);
+    format!(
+        "{prefix}{export}{key_token}={}{comment}",
+        quote_if_needed(new_s)
+    )
+}
+
+fn env_span_comment(lines: &[String], span: &EnvSpan) -> String {
+    if span.end <= span.start {
+        return String::new();
+    }
+    if span.end - span.start == 1 {
+        return env_inline_comment_suffix(&lines[span.start]);
+    }
+    let first = lines[span.start].trim_start();
+    let first = first.strip_prefix("export ").unwrap_or(first);
+    let Some(eq) = first.find('=') else {
+        return String::new();
+    };
+    let mut raw_value = first[eq + 1..].to_string();
+    for extra in &lines[span.start + 1..span.end] {
+        raw_value.push('\n');
+        raw_value.push_str(extra);
+    }
+    let suffix = env_value_and_comment(&raw_value).1;
+    if suffix.starts_with('#') {
+        format!(" {suffix}")
+    } else {
+        suffix.to_string()
+    }
 }
 
 fn replace_env_value(line: &str, new_s: &str) -> String {
@@ -2015,6 +2062,36 @@ PORT=1
         let got = parse_kv(&out, FileFormat::Env).unwrap();
         assert_eq!(got["CERT"], json!("a\npassword=owned"), "{out:?}");
         assert!(got.get("password").is_none(), "{got}");
+
+        let exported = "\
+export CERT=\"-----BEGIN CERTIFICATE-----
+MIIF
+-----END CERTIFICATE-----\" # keep
+PORT=1
+";
+        let old = parse_kv(exported, FileFormat::Env).unwrap();
+        let mut changed = old.clone();
+        changed["CERT"] = json!("a\nb");
+        changed["PORT"] = json!("2");
+        let out = serialize_kv_preserving(exported, &old, &changed, FileFormat::Env).unwrap();
+        assert!(out.contains("export CERT="), "{out:?}");
+        assert!(out.contains("# keep"), "{out:?}");
+        assert!(out.contains("PORT=2"), "{out:?}");
+        let got = parse_kv(&out, FileFormat::Env).unwrap();
+        assert_eq!(got["CERT"], json!("a\nb"), "{out:?}");
+        assert!(got.get("password").is_none(), "{got}");
+
+        let one_line = "export A=1 # local\n";
+        let old = parse_kv(one_line, FileFormat::Env).unwrap();
+        let mut multiline = old.clone();
+        multiline["A"] = json!("x\ny");
+        let out = serialize_kv_preserving(one_line, &old, &multiline, FileFormat::Env).unwrap();
+        assert!(
+            out.contains("export A=") && out.contains("# local"),
+            "{out:?}"
+        );
+        let got = parse_kv(&out, FileFormat::Env).unwrap();
+        assert_eq!(got["A"], json!("x\ny"), "{out:?}");
 
         let written = serialize_kv(
             &json!({"GREETING": "\"hello\"", "FLAG": "'yes'"}),

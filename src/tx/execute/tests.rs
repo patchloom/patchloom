@@ -1742,6 +1742,123 @@ fn read_past_eof_is_no_matches() {
     assert!(!report.ok, "{report:?}");
 }
 
+fn try_symlink_file(target: &std::path::Path, link: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        match std::os::windows::fs::symlink_file(target, link) {
+            Ok(()) => true,
+            Err(err) => {
+                eprintln!("skip file symlink test: {err}");
+                false
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, link);
+        false
+    }
+}
+
+fn symlink_link_bytes(link: &std::path::Path) -> Vec<u8> {
+    let target = std::fs::read_link(link).unwrap();
+    target.as_os_str().as_encoded_bytes().to_vec()
+}
+
+#[test]
+fn expected_sha256_delete_symlink_hashes_the_link_not_the_target() {
+    let dir = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let secret = outside.path().join("secret.txt");
+    let secret_body = "secret-bytes\n";
+    std::fs::write(&secret, secret_body).unwrap();
+    let link = dir.path().join("link.txt");
+    if !try_symlink_file(&secret, &link) {
+        return;
+    }
+    let target_hash = crate::ops::read::sha256_hex(secret_body.as_bytes());
+    let link_hash = crate::ops::read::sha256_hex(&symlink_link_bytes(&link));
+    assert_ne!(target_hash, link_hash);
+
+    let guard = crate::containment::PathGuard::new(
+        dir.path().to_path_buf(),
+        crate::containment::AbsolutePathPolicy::Reject,
+    )
+    .unwrap();
+    let mismatch: crate::plan::Plan = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "expected_sha256": {"link.txt": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+        "operations": [{"op": "file.delete", "path": "link.txt"}]
+    }))
+    .unwrap();
+    let report = crate::tx::execute_plan_direct(mismatch, dir.path(), Some(&guard)).unwrap();
+    assert_eq!(report.error_kind.as_deref(), Some("stale"), "{report:?}");
+    assert!(!report.applied, "{report:?}");
+    let err = report.error.unwrap_or_default();
+    assert!(
+        !err.contains(&target_hash),
+        "mismatch must not report the target hash: {err}"
+    );
+    assert!(
+        err.contains(&link_hash),
+        "mismatch must report the link-text hash: {err}"
+    );
+    assert_eq!(std::fs::read_to_string(&secret).unwrap(), secret_body);
+    assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+
+    let matched: crate::plan::Plan = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "expected_sha256": {"link.txt": link_hash},
+        "operations": [{"op": "file.delete", "path": "link.txt"}]
+    }))
+    .unwrap();
+    let report = crate::tx::execute_plan_direct(matched, dir.path(), Some(&guard)).unwrap();
+    assert!(report.ok, "{report:?}");
+    assert!(
+        std::fs::symlink_metadata(&link).is_err(),
+        "delete must remove the symlink entry"
+    );
+    assert_eq!(std::fs::read_to_string(&secret).unwrap(), secret_body);
+
+    let other = dir.path().join("other.txt");
+    if !try_symlink_file(&secret, &other) {
+        return;
+    }
+    let other_hash = crate::ops::read::sha256_hex(&symlink_link_bytes(&other));
+    let rename: crate::plan::Plan = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "expected_sha256": {"other.txt": other_hash},
+        "operations": [{"op": "file.rename", "from": "other.txt", "to": "renamed.txt"}]
+    }))
+    .unwrap();
+    let report = crate::tx::execute_plan_direct(rename, dir.path(), Some(&guard)).unwrap();
+    assert!(report.ok, "{report:?}");
+    let dest = dir.path().join("renamed.txt");
+    assert!(dest.symlink_metadata().unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read_to_string(&secret).unwrap(), secret_body);
+}
+
+#[test]
+fn expected_sha256_delete_regular_file_uses_file_bytes() {
+    let dir = TempDir::new().unwrap();
+    let body = "hello\n";
+    std::fs::write(dir.path().join("f.txt"), body).unwrap();
+    let hash = crate::ops::read::sha256_hex(body.as_bytes());
+    let plan: crate::plan::Plan = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "expected_sha256": {"f.txt": hash},
+        "operations": [{"op": "file.delete", "path": "f.txt"}]
+    }))
+    .unwrap();
+    let report = crate::tx::execute_plan_direct(plan, dir.path(), None).unwrap();
+    assert!(report.ok, "{report:?}");
+    assert!(!dir.path().join("f.txt").exists());
+}
+
 #[test]
 fn expected_sha256_mismatch_is_stale_and_does_not_write() {
     let dir = TempDir::new().unwrap();

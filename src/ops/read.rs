@@ -142,12 +142,12 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-pub(crate) fn hashes_match(content: &str, expected: &str) -> bool {
+pub(crate) fn hashes_match(content: &[u8], expected: &str) -> bool {
     let want = expected.trim();
     if want.len() != 64 || !want.bytes().all(|b| b.is_ascii_hexdigit()) {
         return false;
     }
-    sha256_hex(content.as_bytes()).eq_ignore_ascii_case(want)
+    sha256_hex(content).eq_ignore_ascii_case(want)
 }
 
 /// Turn `lines` plus Claude/Cursor-style aliases into one `START:END` spec.
@@ -351,9 +351,9 @@ mod tests {
     fn sha256_is_stable_lowercase_hex() {
         let hex = sha256_hex(b"hello\n");
         assert_eq!(hex.len(), 64);
-        assert!(hashes_match("hello\n", &hex));
-        assert!(hashes_match("hello\n", &hex.to_uppercase()));
-        assert!(!hashes_match("hello\n", "abc"));
+        assert!(hashes_match(b"hello\n", &hex));
+        assert!(hashes_match(b"hello\n", &hex.to_uppercase()));
+        assert!(!hashes_match(b"hello\n", "abc"));
     }
 
     #[test]

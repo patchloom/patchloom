@@ -803,7 +803,9 @@ Use these when the top level `doc` command is right, but you need a specific str
 
 **INI:** The first `=` or `:` on a line separates the key and the value. Spaces around that separator are not part of either side. A later `=` or `:` stays in the value (`url=http://example.com:8080`). `a:b=c` is key `a` and value `b=c`. A `;` or `#` after whitespace is a comment and is not part of the value. A blank line, a `#` or `;` comment, and a `[section]` header are not keys. An empty `[section]` is a section with no keys. Spaces around the name inside the brackets are not part of the name (`[ database ]` is `database`). A selector `database.server.port` addresses the existing key `server.port` in section `database`. `database.host` is still section `database` and key `host`. A selector that would build a section inside a section matches nothing. A header that is only spaces is a parse error. Any other line, including an empty key (`=value` or `:value`), is a parse error. An update keeps the separator that line already used and rewrites every copy of that key. A new key is written with `=`. A full write puts root keys before the first section header, because a key after a header is read as part of that section.
 
-**Multi-document YAML:** Streams with more than one `---` document are modeled as a JSON array (one element per document). Use a document index in the selector (`0.metadata.name`, `[1].spec.ports[0].port`). A bare top-level key on a multi-doc file fails with an actionable type error that points at the index form. `doc merge` of any overlay (object or array) into the multi-doc root is also `type_error` (would replace the whole stream). Successful writes re-serialize with `---` separators (not as a single YAML sequence), so `kubectl apply -f` style multi-doc files stay valid.
+**Env:** A `.env` assignment keeps a leading `export` and a trailing `#` comment when the value changes. That includes a value that already spans lines inside quotes, and a new value that contains a newline. The comment stays after the closing quote.
+
+**Multi-document YAML:** Streams with more than one `---` document are modeled as a JSON array (one element per document). Use a document index in the selector (`0.metadata.name`, `[1].spec.ports[0].port`). A bare top-level key on a multi-doc file fails with an actionable type error that points at the index form. `doc merge` of any overlay (object or array) into the multi-doc root is also `type_error` (would replace the whole stream). Successful writes re-serialize with `---` separators (not as a single YAML sequence), so `kubectl apply -f` style multi-doc files stay valid. A `---` line at column 0 inside a quoted scalar or a flow node is a parse error. It is not returned as a JSON array. An indented `---` inside a block scalar stays part of that value.
 
 **Selector predicates:** Filter array items (or values of an object map) inside a selector path.
 
@@ -861,7 +863,7 @@ Predicates can be chained: `data[type=server][port>8000]`.
 - **Leading slash:** A single leading `/` is stripped (JSON Pointer habit). `/feature_flag` sets key `feature_flag`, not a key named `/feature_flag` (#1794). Prefer bare keys in agent prompts.
 - **Root selector:** `.` (also empty or `/`) is the document root. `doc keys FILE .` lists top-level keys. `doc set FILE . VALUE` replaces the whole document.
 - **JSONC:** A block comment is replaced with a space before parse, so `1/*c*/2` is not the number `12`.
-- **TOML integers:** A JSON integer that does not fit in `i64` is written as a TOML integer, not a float.
+- **TOML integers:** A JSON integer that does not fit in `i64` is written as a TOML integer, not a float. A CLI token that is digits with an optional leading `+` or `-`, and that fits in neither `i64` nor `u64`, stays that text. `doc set` does not round it through a float. A leading `+` on a value that fits in `u64` stays an integer (`+9223372036854775808` is `9223372036854775808`). `+42` and the `i64` limits stay integers. `01` and `-01` stay text.
 - **TOML array of tables:** A same-length update replaces an element that is no longer a table. The old table is not left in place.
 - **YAML lists:** A comment between entries stays with the list. A comment after the last entry and before the next key stays outside the splice.
 
@@ -1159,10 +1161,10 @@ Use these when newline and whitespace correctness is the main concern.
 <!-- ref:tx-field:expected_sha256 -->
 ### `expected_sha256`
 
-- **What it does:** Map of plan path to the sha256 hex of that file's text before the plan runs. The engine checks that pre-plan text before the op uses the file, including when an earlier op in the same plan already changed the pending body. `read` also returns `sha256` of the whole file, including when `lines` or `offset`/`limit` returns a slice.
+- **What it does:** Map of plan path to the sha256 hex of that file's text before the plan runs. The engine checks that pre-plan text before the op uses the file, including when an earlier op in the same plan already changed the pending body. `read` also returns `sha256` of the whole file, including when `lines` or `offset`/`limit` returns a slice. For `file.delete`, `file.rename`, and a patch path that uses entry mode, a symlink is hashed as the link text. The check does not open the target. `read` follows a symlink, so its `sha256` is the target text and does not match a delete or rename of the link.
 - **Use when:** A write must apply only if the file is still the version that was read. Same idea as HTTP `If-Match` and a whole-file checksum on a line edit.
 - **Field value:** Object of path to 64 hex characters. Omitted skips the check.
-- **Failure behavior:** A mismatch or a missing file is `error_kind: stale` (exit 1) and nothing is written. A hash that is not 64 hex characters is `invalid_input`.
+- **Failure behavior:** A mismatch or a missing file is `error_kind: stale` (exit 1) and nothing is written. A symlink mismatch on an entry-mode path reports the link-text hash. A hash that is not 64 hex characters is `invalid_input`.
 
 ### Transaction operations
 
