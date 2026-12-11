@@ -31,7 +31,7 @@ pub(crate) fn execute_tidy_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::R
                         .unwrap_or(file.as_path())
                         .to_string_lossy()
                         .replace('\\', "/");
-                    enforce_expected_sha256(&rel, tx)?;
+                    enforce_expected_sha256(&rel, tx, false)?;
                     let child = Operation::TidyFix {
                         path: rel,
                         ensure_final_newline: *ensure_final_newline,

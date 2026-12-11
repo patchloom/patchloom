@@ -774,13 +774,96 @@ pub(crate) fn execute_doc_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::Re
     }
 }
 
+/// True when this declared path is hashed as a directory entry.
+///
+/// Delete and rename never follow the last component. Patch rename and
+/// empty-hunk delete match [`enforce_guard_for_op`]. Content edits follow.
+fn path_hash_uses_entry(op: &Operation, rel: &str) -> bool {
+    if op.uses_entry_containment() {
+        return true;
+    }
+    let Operation::PatchApply { diff, .. } = op else {
+        return false;
+    };
+    if crate::ops::begin_patch::looks_like_begin_patch(diff) {
+        let Ok(ops) = crate::ops::begin_patch::parse_begin_patch(diff) else {
+            return false;
+        };
+        return crate::ops::begin_patch::begin_patch_containment_checks(&ops)
+            .into_iter()
+            .any(|(path, entry)| entry && path == rel);
+    }
+    if crate::ops::search_replace::looks_like_search_replace(diff) {
+        return false;
+    }
+    let Ok(files) = crate::ops::patch::parse_patch(diff) else {
+        return false;
+    };
+    files.iter().any(|pf| {
+        pf.uses_entry_containment() && (pf.path == rel || pf.rename_from.as_deref() == Some(rel))
+    })
+}
+
+enum EntryHash {
+    /// Regular file. Use the pending original, or read this path.
+    FileText,
+    /// Symlink. Hash the link text. Do not open the target.
+    Link(Vec<u8>),
+    /// Missing, directory, or a special file that must not be opened.
+    Missing,
+}
+
+fn entry_hash_source(path: &Path) -> anyhow::Result<EntryHash> {
+    use crate::ops::file::{PathEntryKind, classify_path_entry};
+    match classify_path_entry(path) {
+        PathEntryKind::Missing | PathEntryKind::RealDirectory => Ok(EntryHash::Missing),
+        PathEntryKind::RegularFile => Ok(EntryHash::FileText),
+        PathEntryKind::Special => {
+            let meta = std::fs::symlink_metadata(path)?;
+            if meta.file_type().is_symlink() {
+                let target = std::fs::read_link(path)?;
+                Ok(EntryHash::Link(
+                    target.as_os_str().as_encoded_bytes().to_vec(),
+                ))
+            } else {
+                Ok(EntryHash::Missing)
+            }
+        }
+    }
+}
+
+fn staged_original_bytes(tx: &TxState<'_>, abs: &Path) -> Option<Vec<u8>> {
+    let (original, _) = tx.pending.get(abs)?;
+    if tx.existed_before.contains(abs) {
+        Some(original.as_bytes().to_vec())
+    } else {
+        None
+    }
+}
+
+fn read_text_bytes(abs: &Path, rel: &str) -> anyhow::Result<Option<Vec<u8>>> {
+    match crate::files::load_text_strict(abs, rel) {
+        Ok(text) => Ok(Some(text.into_bytes())),
+        Err(err) if crate::exit::is_io_not_found(&err) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 /// Hash-check one relative path against its pre-plan text.
 ///
 /// No map, or no entry for `rel`, is a skip. A path already staged in
 /// `pending` is checked from the original slot (the bytes loaded from
 /// disk), not the body later ops have written. A second edit of the same
 /// file must not look stale (#2632).
-pub(crate) fn enforce_expected_sha256(rel: &str, tx: &TxState<'_>) -> anyhow::Result<()> {
+///
+/// `entry` is the delete/rename containment mode. A symlink is hashed as
+/// the link text. The target is not opened, and a mismatch reports that
+/// entry hash.
+pub(crate) fn enforce_expected_sha256(
+    rel: &str,
+    tx: &TxState<'_>,
+    entry: bool,
+) -> anyhow::Result<()> {
     let Some(expected) = tx.expected_sha256 else {
         return Ok(());
     };
@@ -795,18 +878,22 @@ pub(crate) fn enforce_expected_sha256(rel: &str, tx: &TxState<'_>) -> anyhow::Re
         .into());
     }
     let abs = tx.cwd.join(rel);
-    let got = if let Some((original, _)) = tx.pending.get(&abs) {
-        if tx.existed_before.contains(&abs) {
-            Some(original.clone())
-        } else {
-            None
+    let got = if entry {
+        match entry_hash_source(&abs)? {
+            EntryHash::Link(bytes) => Some(bytes),
+            EntryHash::Missing => staged_original_bytes(tx, &abs),
+            EntryHash::FileText => {
+                if tx.pending.contains_key(&abs) {
+                    staged_original_bytes(tx, &abs)
+                } else {
+                    read_text_bytes(&abs, rel)?
+                }
+            }
         }
+    } else if tx.pending.contains_key(&abs) {
+        staged_original_bytes(tx, &abs)
     } else if abs.is_file() {
-        match crate::files::load_text_strict(&abs, rel) {
-            Ok(text) => Some(text),
-            Err(err) if crate::exit::is_io_not_found(&err) => None,
-            Err(err) => return Err(err),
-        }
+        read_text_bytes(&abs, rel)?
     } else {
         None
     };
@@ -816,8 +903,8 @@ pub(crate) fn enforce_expected_sha256(rel: &str, tx: &TxState<'_>) -> anyhow::Re
         }
         .into());
     };
+    let actual = crate::ops::read::sha256_hex(&got);
     if !crate::ops::read::hashes_match(&got, want) {
-        let actual = crate::ops::read::sha256_hex(got.as_bytes());
         return Err(crate::exit::StaleContentError {
             msg: format!("{rel}: sha256 {actual} does not match expected {want}"),
         }
@@ -828,7 +915,8 @@ pub(crate) fn enforce_expected_sha256(rel: &str, tx: &TxState<'_>) -> anyhow::Re
 
 pub(crate) fn execute_operation(op: &Operation, tx: &mut TxState<'_>) -> anyhow::Result<usize> {
     for rel in op.declared_paths() {
-        enforce_expected_sha256(&rel, tx)?;
+        let entry = path_hash_uses_entry(op, &rel);
+        enforce_expected_sha256(&rel, tx, entry)?;
     }
     // Guard is enforced upfront in execute_plan_direct (for library plans) and via MCP pre-checks.
     // Single-op api::* uses ensure_contained inside write paths.

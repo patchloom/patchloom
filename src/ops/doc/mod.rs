@@ -1583,14 +1583,14 @@ fn serialize_multi_document_yaml(
 /// Parse a CLI value string into a [`serde_json::Value`].
 ///
 /// Recognition order: JSON-quoted string, JSON object/array, boolean, null,
-/// i64, u64, an all-digit token above `u64::MAX` (kept as a decimal string),
-/// f64, then a bare string.
+/// i64, u64, a decimal integer that fits in neither (kept as text, with an
+/// optional leading `+` or `-`), f64, then a bare string.
 ///
 /// u64 is before f64 so an integer above `i64::MAX` keeps every digit.
 /// Parsing those tokens as f64 rounds them (`9223372036854775808` was
-/// written as `9223372036854776000.0`). An all-digit token above `u64::MAX`
-/// stays a decimal string: `serde_json::Number` cannot store it, and f64
-/// would round it. A quoted CLI string is unchanged.
+/// written as `9223372036854776000.0`). The same rounding hits one below
+/// `i64::MIN` and a decimal token above `u64::MAX`, including a leading
+/// `+`. Those tokens stay the original text. A quoted CLI string is unchanged.
 ///
 /// Bare floats (`2.0`, `1.5`) become JSON numbers by design (batch/CLI
 /// contract). For a string version field, quote the value:
@@ -1635,10 +1635,10 @@ pub fn parse_value(s: &str) -> serde_json::Value {
     if let Ok(n) = s.parse::<u64>() {
         return serde_json::Value::Number(n.into());
     }
-    // All digits, but larger than u64. A float would round the text.
-    // Keep the decimal string. Do not treat a quoted CLI string as an
-    // integer: that input already returned above.
-    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+    // Digits, with an optional sign, that fit in neither i64 nor u64.
+    // `+18446744073709551616` and one below `i64::MIN` must not fall
+    // through to f64. A quoted CLI string already returned above.
+    if decimal_integer_token(s) {
         return serde_json::Value::String(s.to_string());
     }
     // Float
@@ -1649,6 +1649,15 @@ pub fn parse_value(s: &str) -> serde_json::Value {
     }
     // Bare string
     serde_json::Value::String(s.to_string())
+}
+
+/// Optional `+` or `-`, then one or more digits and nothing else.
+fn decimal_integer_token(s: &str) -> bool {
+    let digits = s
+        .strip_prefix('+')
+        .or_else(|| s.strip_prefix('-'))
+        .unwrap_or(s);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// True when `s` is an integer token with a padded zero, such as `01` or `-007`.

@@ -872,6 +872,43 @@ mod basic {
     }
 
     #[test]
+    fn parse_value_signed_integer_outside_i64_stays_decimal_string() {
+        // Below i64::MIN, and above u64::MAX even with a leading plus.
+        // u64 accepts '+', so a plus on a value that fits stays an integer.
+        for digits in ["-9223372036854775809", "+18446744073709551616"] {
+            let v = parse_value(digits);
+            assert_eq!(v, json!(digits), "{digits} -> {v}");
+            assert!(!v.is_f64(), "{digits} rounded: {v}");
+            let mut new_root = json!({"n": 1});
+            new_root["n"] = v.clone();
+            let rendered = serialize_value_preserving(
+                "n = 1\n",
+                &json!({"n": 1}),
+                &new_root,
+                &FileFormat::Toml,
+            )
+            .unwrap();
+            assert!(
+                rendered.contains(&format!("\"{digits}\"")),
+                "{digits} must stay exact text, got {rendered}"
+            );
+            assert!(!rendered.contains("9223372036854776000"), "{rendered}");
+            assert_eq!(parse_doc(&rendered, &FileFormat::Toml).unwrap()["n"], v);
+        }
+        let plus_u64 = parse_value("+9223372036854775808");
+        assert_eq!(plus_u64.as_u64(), Some(9_223_372_036_854_775_808));
+        assert!(!plus_u64.is_f64(), "{plus_u64}");
+        assert_eq!(
+            parse_value("+18446744073709551615").as_u64(),
+            Some(u64::MAX)
+        );
+        assert_eq!(parse_value("-9223372036854775808").as_i64(), Some(i64::MIN));
+        assert_eq!(parse_value("+9223372036854775807").as_i64(), Some(i64::MAX));
+        assert_eq!(parse_value("+42").as_i64(), Some(42));
+        assert_eq!(parse_value("-42").as_i64(), Some(-42));
+    }
+
+    #[test]
     fn parse_toml_bare_integer_above_u64_max_reads_exact_digits() {
         let digits = "18446744073709551616";
         let orig = format!("n = {digits} # keep\nother = 1\n");
@@ -1511,6 +1548,44 @@ mod error_handling {
     fn is_multi_document_consecutive_separators() {
         // Two consecutive --- with no content between them.
         assert!(is_multi_document_yaml("---\n---\nsecond: 2\n"));
+    }
+
+    #[test]
+    fn yaml_column0_marker_inside_quotes_or_flow_is_parse_error() {
+        // The YAML parser rejects a column-0 --- inside a quoted scalar
+        // or a flow node. Single-document and multi-document reads return
+        // that same error, so doc get does not wrap the file as an array.
+        for yaml in [
+            "note: \"line\n---\nstill\"\n",
+            "note: 'line\n---\nstill'\n",
+            "items: [\n---\n]\n",
+        ] {
+            let err = parse_doc(yaml, &FileFormat::Yaml).unwrap_err();
+            assert!(crate::exit::is_parse_error(&err), "{yaml:?}: {err}");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("document marker") || msg.contains("flow content"),
+                "{yaml:?}: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn yaml_indented_block_marker_stays_one_document() {
+        let yaml = "- |\n  ---\n  still\n";
+        assert!(!is_multi_document_yaml(yaml), "{yaml:?}");
+        let val = parse_doc(yaml, &FileFormat::Yaml).unwrap();
+        assert_eq!(val[0], json!("---\nstill\n"));
+    }
+
+    #[test]
+    fn yaml_comment_quote_does_not_hide_next_document() {
+        let yaml = "a: 1 # say \"hello\n---\nb: 2\n";
+        assert!(is_multi_document_yaml(yaml), "{yaml:?}");
+        let val = parse_doc(yaml, &FileFormat::Yaml).unwrap();
+        let arr = val.as_array().expect("comment quote is not a string");
+        assert_eq!(arr.len(), 2, "{val}");
+        assert_eq!(arr[1]["b"], json!(2));
     }
 
     #[test]
