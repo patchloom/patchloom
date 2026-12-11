@@ -116,6 +116,102 @@ def test_case_insensitive_license():
     assert rc == 0, f"Expected 0, got {rc}: {out}"
 
 
+def test_quinn_proto_patched_cve_filtered():
+    """0.11.19 already contains the fix for CVE-2026-145176 (0.11.18)."""
+    issues = [
+        {
+            "revisionId": "cargo+quinn-proto$0.11.19",
+            "type": "vulnerability",
+            "cve": "CVE-2026-145176",
+            "fixedIn": "0.11.18",
+        },
+    ]
+    rc, out = run_filter(issues)
+    assert rc == 0, f"Expected 0, got {rc}: {out}"
+
+
+def test_quinn_proto_unnamed_on_patched_revision_filtered():
+    """FOSSA can emit a vulnerability row with no CVE after OSV is clean."""
+    issues = [
+        {
+            "revisionId": "cargo+quinn-proto$0.11.19",
+            "type": "vulnerability",
+            "cve": None,
+            "fixedIn": None,
+        },
+    ]
+    rc, out = run_filter(issues)
+    assert rc == 0, f"Expected 0, got {rc}: {out}"
+
+
+def test_quinn_proto_nvd_range_with_no_safe_version_filtered():
+    """CVE-2026-142232 is the gapped-frame flood 0.11.19 already rejects."""
+    issues = [
+        {
+            "revisionId": "cargo+quinn-proto$0.11.19",
+            "type": "vulnerability",
+            "cve": "CVE-2026-142232",
+            "fixedIn": "NO_SAFE_VERSION",
+        },
+    ]
+    rc, out = run_filter(issues)
+    assert rc == 0, f"Expected 0, got {rc}: {out}"
+
+
+def test_quinn_proto_unknown_cve_with_no_safe_version_not_filtered():
+    issues = [
+        {
+            "revisionId": "cargo+quinn-proto$0.11.19",
+            "type": "vulnerability",
+            "cve": "CVE-2099-0002",
+            "fixedIn": "NO_SAFE_VERSION",
+        },
+    ]
+    rc, out = run_filter(issues)
+    assert rc == 1, f"Expected 1, got {rc}: {out}"
+    assert "CVE-2099-0002" in out
+
+
+def test_quinn_proto_unknown_cve_not_filtered():
+    issues = [
+        {
+            "revisionId": "cargo+quinn-proto$0.11.19",
+            "type": "vulnerability",
+            "cve": "CVE-2099-0001",
+            "fixedIn": "0.11.20",
+        },
+    ]
+    rc, out = run_filter(issues)
+    assert rc == 1, f"Expected 1, got {rc}: {out}"
+    assert "CVE-2099-0001" in out
+
+
+def test_quinn_proto_unparseable_fixed_in_not_filtered():
+    issues = [
+        {
+            "revisionId": "cargo+quinn-proto$0.11.19",
+            "type": "vulnerability",
+            "cve": None,
+            "fixedIn": "see dashboard",
+        },
+    ]
+    rc, out = run_filter(issues)
+    assert rc == 1, f"Expected 1, got {rc}: {out}"
+
+
+def test_quinn_proto_below_patched_line_not_filtered():
+    issues = [
+        {
+            "revisionId": "cargo+quinn-proto$0.11.18",
+            "type": "vulnerability",
+            "cve": "RUSTSEC-2026-0524",
+            "fixedIn": "0.11.19",
+        },
+    ]
+    rc, out = run_filter(issues)
+    assert rc == 1, f"Expected 1, got {rc}: {out}"
+
+
 if __name__ == "__main__":
     tests = [f for f in dir() if f.startswith("test_")]
     passed = 0
