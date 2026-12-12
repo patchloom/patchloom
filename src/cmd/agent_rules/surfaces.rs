@@ -120,7 +120,10 @@ pub(crate) fn append_surfaces(
              Force a string with nested JSON quotes: batch `doc.set f.json v \"\\\"2.0\\\"\"`, \
              or CLI Unix `doc.set config.json version '\"1.0\"'` / Windows \
              `doc.set config.json version \"\\\"1.0\\\"\"`. Prefer `tx`/MCP JSON \
-             `\"value\": \"2.0\"` when quoting is painful.\n\n",
+             `\"value\": \"2.0\"` when quoting is painful. A CLI token that is digits \
+             with an optional leading `+` or `-`, and that fits in neither `i64` nor \
+             `u64`, stays that text; `doc set` does not round it through a float, and \
+             a leading `+` that fits in `u64` stays an integer.\n\n",
         );
 
         out.push_str(

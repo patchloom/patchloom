@@ -151,6 +151,12 @@ mod basic {
             "doc.set description must say single concrete path and point to doc.update: {base}"
         );
         assert!(
+            base.contains("leading export")
+                && base.contains("trailing # comment")
+                && base.contains("contains a newline"),
+            "doc.set description must keep a .env export and comment, including newlines: {base}"
+        );
+        assert!(
             !base.contains("items[name=") || base.contains("doc.update"),
             "if predicate examples appear they must still route to doc.update: {base}"
         );
@@ -161,6 +167,24 @@ mod basic {
         assert!(
             desc.contains("doc.update") || desc.contains("doc_update"),
             "MCP doc_set description must mention doc.update or doc_update: {desc}"
+        );
+    }
+
+    #[test]
+    fn symlink_sha256_descriptions_distinguish_read_from_entry_ops() {
+        for name in ["file.delete", "file.rename", "read"] {
+            let base = operation_description(name).unwrap_or_else(|| panic!("{name} missing"));
+            assert!(
+                base.contains("expected_sha256")
+                    && base.contains("link text")
+                    && base.contains("does not match a delete or rename of the link"),
+                "{name} must state the symlink sha256 contract: {base}"
+            );
+        }
+        let read = operation_description("read").expect("read");
+        assert!(
+            read.contains("follows a symlink"),
+            "read must follow a symlink for sha256: {read}"
         );
     }
 

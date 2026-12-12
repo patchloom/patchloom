@@ -292,7 +292,7 @@ On Windows (where heredocs are not available), write operations to a file and pa
 patchloom batch ops.txt --apply
 ```
 
-**Note:** Values are parsed as JSON first. An unquoted `1.0` is parsed as a number. Batch `doc.set f.json v "2.0"` is still a number (quote removal leaves `2.0`). Force a string with nested JSON quotes: batch `doc.set f.json v "\"2.0\""`, or CLI Unix `doc.set config.json version '"1.0"'` / Windows `doc.set config.json version "\"1.0\""`. Prefer `tx`/MCP JSON `"value": "2.0"` when quoting is painful.
+**Note:** Values are parsed as JSON first. An unquoted `1.0` is parsed as a number. Batch `doc.set f.json v "2.0"` is still a number (quote removal leaves `2.0`). Force a string with nested JSON quotes: batch `doc.set f.json v "\"2.0\""`, or CLI Unix `doc.set config.json version '"1.0"'` / Windows `doc.set config.json version "\"1.0\""`. Prefer `tx`/MCP JSON `"value": "2.0"` when quoting is painful. A CLI token that is digits with an optional leading `+` or `-`, and that fits in neither `i64` nor `u64`, stays that text; `doc set` does not round it through a float, and a leading `+` that fits in `u64` stays an integer.
 
 For complex plans needing format/validate lifecycle, regex replace, or `--nth`, use `tx` with JSON:
 
@@ -553,10 +553,10 @@ flags[!deprecated]              # absent, false, or null
 - `file.prepend`: Prepend content to an existing file. Inserts the file's line ending after the new text when that text does not already end with one.
 - `notebook.edit`: Replace the source of one Jupyter notebook cell by its id. Pass the new cell body as one string. It is stored as an nbformat array of lines. Cell type, outputs, and the rest of the file stay put. A missing id is no_matches. A duplicate id is ambiguous. This does not run the cell.
 - `file.create`: Create a new file with specified content.
-- `file.delete`: Delete a file. Default fails with not_found if the path is missing. Set if_exists=true to soft-skip a missing file (no write, success).
-- `file.rename`: Rename (move) a file.
+- `file.delete`: Delete a file. Default fails with not_found if the path is missing. Set if_exists=true to soft-skip a missing file (no write, success). When a plan sets expected_sha256, a symlink is hashed as the link text and the target is not opened. Read follows a symlink, so its sha256 is the target text and does not match a delete or rename of the link.
+- `file.rename`: Rename (move) a file. When a plan sets expected_sha256, a symlink is hashed as the link text and the target is not opened. Read follows a symlink, so its sha256 is the target text and does not match a delete or rename of the link.
 - `tidy.fix`: Normalize whitespace in a file or directory. A directory path expands with the same ignore-aware walker as CLI tidy fix (one write per text file). When op fields are omitted, defaults match CLI tidy fix (trim trailing whitespace + ensure final newline; mixed line endings flatten to the dominant style; uniform CRLF/LF stays). Set normalize_eol to keep to opt out of flattening. Precedence: defaults → plan write_policy → op fields. Plan write_policy is not re-applied at commit for paths last written by tidy.fix so op fields stick (#1840, #1847).
-- `doc.set`: Set a value at a single concrete selector path in a JSON, JSONC, YAML, TOML, .env, .ini, or .properties file (keys and indexes such as server.port or items.0.v). Parser-backed; output is always valid. Not for predicates or wildcards (items[name=foo].v, items[*].v); use doc.update for multi-match writes. Default creates a missing key and fails with not_found if the file is missing. Set if_exists=true to soft-skip when the file is missing or the selector is not present (does not create the key).
+- `doc.set`: Set a value at a single concrete selector path in a JSON, JSONC, YAML, TOML, .env, .ini, or .properties file (keys and indexes such as server.port or items.0.v). Parser-backed; output is always valid. Not for predicates or wildcards (items[name=foo].v, items[*].v); use doc.update for multi-match writes. Default creates a missing key and fails with not_found if the file is missing. Set if_exists=true to soft-skip when the file is missing or the selector is not present (does not create the key). A .env rewrite keeps a leading export and a trailing # comment, including when the value spans lines or the new value contains a newline.
 - `doc.delete`: Delete a value at a selector path in a JSON, YAML, or TOML file. CLI --json and MCP/tx success include changed and removed (0 on missing key; exit 0 / ok is idempotent).
 - `doc.merge`: Deep-merge a JSON object into a document root, or into a selector path (e.g. multi-doc YAML `0` / `[0]`).
 - `doc.append`: Append a value to an array at a selector path.
@@ -574,7 +574,7 @@ flags[!deprecated]              # absent, false, or null
 - `doc.update`: Set a new value at every location matching a selector. Use wildcards (items[*].enabled) or selector predicates (items[name=foo].v). Not a separate --where flag; the filter is part of the selector string.
 - `doc.delete_where`: Delete array elements matching a key=value predicate via --predicate (CLI) or the predicate field (plans). For scalar arrays use .=x, _=x, or value=x. Different from doc.update, which filters inside the selector path. CLI --json and MCP/tx success include changed and removed (0 when no elements match; exit 0 / ok is idempotent).
 - `search`: Search for text across files. Pattern is regex by default (set literal:true for fixed strings). Optional context and count assertion. Supports layered ignores: literal, globs (include), exclude_patterns, custom_ignore_filenames, max_results, before_context/after_context.
-- `read`: Read file contents with optional line range.
+- `read`: Read file contents with optional line range. When a plan sets expected_sha256, delete and rename hash a symlink as the link text and do not open the target. Read follows a symlink, so its sha256 is the target text and does not match a delete or rename of the link.
 - `md.dedupe_headings`: Remove later whole sections whose heading text+level already appeared (heading and body until next same-or-higher heading; unique second-section content is discarded).
 - `md.lint_agents`: Lint an AGENTS.md file for common issues.
 - `ast.rename`: AST-aware rename: rename identifiers skipping strings and comments.
