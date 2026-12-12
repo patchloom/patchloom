@@ -11,6 +11,15 @@ present (applied to the GitHub Release body by the host job). Versioned
 sections below are managed by release-please.
 
 
+## [0.37.12](https://github.com/patchloom/patchloom/compare/patchloom-v0.37.11...patchloom-v0.37.12) (2026-12-12)
+
+
+### Bug Fixes
+
+* bump rmcp, serde, tokio, and the yaml parser ([#2789](https://github.com/patchloom/patchloom/issues/2789)) ([ec5ec57](https://github.com/patchloom/patchloom/commit/ec5ec5797fff975d1fb4d8a6a11d6646194a316b)), closes [#2787](https://github.com/patchloom/patchloom/issues/2787)
+* keep exact CLI integers, env comments, and symlink hashes ([#2785](https://github.com/patchloom/patchloom/issues/2785)) ([1c3cd76](https://github.com/patchloom/patchloom/commit/1c3cd7631e7b5d4b2b552a85efac6bea89f83479))
+* tell agents the integer, env, and symlink hash contracts ([#2788](https://github.com/patchloom/patchloom/issues/2788)) ([35ca06a](https://github.com/patchloom/patchloom/commit/35ca06aa43ee05ce2e06611bee229a689bd68e6a))
+
 ## [0.37.11](https://github.com/patchloom/patchloom/compare/patchloom-v0.37.10...patchloom-v0.37.11) (2026-11-25)
 
 
