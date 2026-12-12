@@ -1843,6 +1843,47 @@ fn expected_sha256_delete_symlink_hashes_the_link_not_the_target() {
 }
 
 #[test]
+fn sha256_hex_for_delete_rename_delete_rejects_target_bytes() {
+    let dir = TempDir::new().unwrap();
+    let target = dir.path().join("target.txt");
+    std::fs::write(&target, b"hello").unwrap();
+    let link = dir.path().join("link");
+    if !try_symlink_file(&target, &link) {
+        return;
+    }
+    let helper = crate::ops::read::sha256_hex_for_delete_rename(&link).unwrap();
+    let hello = crate::ops::read::sha256_hex(b"hello");
+    assert_ne!(helper, hello);
+    let read_digest =
+        crate::ops::read::sha256_hex(crate::api::read(&target, None, None).unwrap().as_bytes());
+    assert_eq!(
+        crate::ops::read::sha256_hex_for_delete_rename(&target).unwrap(),
+        read_digest
+    );
+
+    let mismatch: crate::plan::Plan = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "expected_sha256": {"link": hello},
+        "operations": [{"op": "file.delete", "path": "link"}]
+    }))
+    .unwrap();
+    let report = crate::tx::execute_plan_direct(mismatch, dir.path(), None).unwrap();
+    assert_eq!(report.error_kind.as_deref(), Some("stale"), "{report:?}");
+    assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+
+    let matched: crate::plan::Plan = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "expected_sha256": {"link": helper},
+        "operations": [{"op": "file.delete", "path": "link"}]
+    }))
+    .unwrap();
+    let report = crate::tx::execute_plan_direct(matched, dir.path(), None).unwrap();
+    assert!(report.ok, "{report:?}");
+    assert!(std::fs::symlink_metadata(&link).is_err());
+    assert_eq!(std::fs::read(&target).unwrap(), b"hello");
+}
+
+#[test]
 fn expected_sha256_delete_regular_file_uses_file_bytes() {
     let dir = TempDir::new().unwrap();
     let body = "hello\n";

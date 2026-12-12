@@ -821,10 +821,9 @@ fn entry_hash_source(path: &Path) -> anyhow::Result<EntryHash> {
         PathEntryKind::Special => {
             let meta = std::fs::symlink_metadata(path)?;
             if meta.file_type().is_symlink() {
-                let target = std::fs::read_link(path)?;
-                Ok(EntryHash::Link(
-                    target.as_os_str().as_encoded_bytes().to_vec(),
-                ))
+                Ok(EntryHash::Link(crate::ops::read::symlink_target_bytes(
+                    path,
+                )?))
             } else {
                 Ok(EntryHash::Missing)
             }
@@ -886,7 +885,13 @@ pub(crate) fn enforce_expected_sha256(
                 if tx.pending.contains_key(&abs) {
                     staged_original_bytes(tx, &abs)
                 } else {
-                    read_text_bytes(&abs, rel)?
+                    // Same bytes as `sha256_hex_for_delete_rename` (#2792).
+                    // A race to missing stays the stale "file is missing" report.
+                    match crate::ops::read::delete_rename_hash_bytes(&abs) {
+                        Ok(bytes) => Some(bytes),
+                        Err(err) if crate::exit::is_io_not_found(&err) => None,
+                        Err(err) => return Err(err),
+                    }
                 }
             }
         }

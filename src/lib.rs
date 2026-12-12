@@ -123,7 +123,11 @@
 //! `backup::restore_path_from_session` / `restore_path_from_latest_backup` (#1660).
 //! After Apply, `EditResult.backup_session` names the session created for that
 //! write so hosts can call `restore_path_from_session` without re-listing
-//! backups (#1686). Nested monorepos: `backup::list_sessions_under` walks
+//! backups (#1686). `backup::with_backup_store` keeps that session outside the
+//! project (#2791). `file_create_bytes`, `file_append_bytes`, and
+//! `file_prepend_bytes` write payloads that are not UTF-8 (#2790).
+//! `sha256_hex_for_delete_rename` is the digest delete and rename compare
+//! (#2792). Nested monorepos: `backup::list_sessions_under` walks
 //! descendant `.patchloom/backups` roots (#1688). Ancestor discovery:
 //! `backup::find_backup_roots(path)` walks parents for roots that contain
 //! `.patchloom/backups` (#1934). File create/delete/rename/append and

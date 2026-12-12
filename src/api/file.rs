@@ -5,8 +5,9 @@
 
 use std::path::Path;
 
+use anyhow::Context;
 #[cfg(not(any(feature = "cli", feature = "files")))]
-use anyhow::{Context, bail};
+use anyhow::bail;
 
 use crate::containment::PathGuard;
 use crate::plan::Operation;
@@ -612,4 +613,381 @@ pub fn file_prepend(
     };
     file_write(op, path, mode, guard, "prepend")
         .map_err(|err| name_error_with_caller_path(err, &op_path, path))
+}
+
+/// Create a file from raw bytes, including a payload that is not UTF-8.
+///
+/// Same Apply path as [`file_create`]: PathGuard (entry check and follow
+/// check), one backup session on [`EditResult::backup_session`], and the
+/// hardlink-preserving commit. `force` overwrites a binary or invalid UTF-8
+/// file. A symlink destination is refused (#2790).
+pub fn file_create_bytes(
+    path: &Path,
+    content: &[u8],
+    force: bool,
+    mode: ApplyMode,
+    guard: Option<&PathGuard>,
+) -> anyhow::Result<EditResult> {
+    file_write_bytes(path, content, force, mode, guard, "create")
+}
+
+/// Append raw bytes to an existing file.
+///
+/// The bytes are added as they are. A non-UTF-8 slice is not an encoding
+/// error. The file must exist (#2790).
+pub fn file_append_bytes(
+    path: &Path,
+    content: &[u8],
+    mode: ApplyMode,
+    guard: Option<&PathGuard>,
+) -> anyhow::Result<EditResult> {
+    file_write_bytes(path, content, false, mode, guard, "append")
+}
+
+/// Prepend raw bytes to an existing file.
+///
+/// The bytes are inserted at the start as they are. The file must exist (#2790).
+pub fn file_prepend_bytes(
+    path: &Path,
+    content: &[u8],
+    mode: ApplyMode,
+    guard: Option<&PathGuard>,
+) -> anyhow::Result<EditResult> {
+    file_write_bytes(path, content, false, mode, guard, "prepend")
+}
+
+fn file_write_bytes(
+    path: &Path,
+    content: &[u8],
+    force: bool,
+    mode: ApplyMode,
+    guard: Option<&PathGuard>,
+    action: &'static str,
+) -> anyhow::Result<EditResult> {
+    let is_create = action == "create";
+    if let Ok(text) = std::str::from_utf8(content) {
+        crate::ops::file::reject_whitespace_only_payload(text, action)?;
+    }
+    crate::ops::file::ensure_not_windows_ads_path(path, &path.to_string_lossy())?;
+    crate::ops::file::ensure_not_windows_illegal_dest(path, &path.to_string_lossy())?;
+    // Entry check keeps a workspace symlink inside the guard. The follow
+    // check still refuses a target that leaves the workspace.
+    super::ensure_contained_entry(guard, path)?;
+    let abs = super::library_abs_path(path, guard)?;
+    let abs = abs.as_path();
+    let display = path.to_string_lossy();
+
+    use crate::ops::file::{PathEntryKind, classify_path_entry, path_entry_exists};
+    if is_create {
+        if classify_path_entry(abs) == PathEntryKind::RealDirectory {
+            return Err(anyhow::Error::new(crate::exit::InvalidInputError {
+                msg: format!("target is not a file: {display}"),
+            }));
+        }
+        crate::ops::file::ensure_parent_components_are_directories(abs)
+            .map_err(anyhow::Error::new)?;
+        if !force && path_entry_exists(abs) {
+            return Err(anyhow::Error::new(crate::exit::AlreadyExistsError {
+                msg: format!("file already exists: {display} (use force to overwrite)"),
+            }));
+        }
+        if force {
+            crate::ops::file::refuse_symlink_destination(abs, &display)
+                .map_err(anyhow::Error::new)?;
+        }
+    } else {
+        if !path_entry_exists(abs) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("file does not exist: {display}"),
+            )
+            .into());
+        }
+        if !crate::ops::file::is_followed_content_file(abs) {
+            return Err(anyhow::Error::new(crate::exit::InvalidInputError {
+                msg: format!("target is not a file: {display}"),
+            }));
+        }
+        if content.is_empty() {
+            let original =
+                std::fs::read(abs).with_context(|| format!("failed to read {display}"))?;
+            return Ok(super::build_edit_result(
+                &display,
+                String::from_utf8_lossy(&original).into_owned(),
+                String::from_utf8_lossy(&original).into_owned(),
+                false,
+                action,
+                None,
+            ));
+        }
+    }
+
+    let original = if is_create {
+        if path_entry_exists(abs) && crate::ops::file::is_regular_file_for_backup(abs) {
+            std::fs::read(abs).with_context(|| format!("failed to read {display}"))?
+        } else {
+            Vec::new()
+        }
+    } else {
+        std::fs::read(abs).with_context(|| format!("failed to read {display}"))?
+    };
+    let mut new_bytes = Vec::with_capacity(original.len() + content.len());
+    if is_create {
+        new_bytes.extend_from_slice(content);
+    } else if action == "append" {
+        new_bytes.extend_from_slice(&original);
+        new_bytes.extend_from_slice(content);
+    } else {
+        new_bytes.extend_from_slice(content);
+        new_bytes.extend_from_slice(&original);
+    }
+
+    let backup_root = super::library_project_root(path, guard);
+    let (applied, backup_session) = super::apply_mutation_at(
+        abs,
+        mode,
+        None,
+        backup_root,
+        |backup| {
+            if is_create {
+                record_missing_parents(backup, abs);
+            }
+            backup.save_before_write(abs)?;
+            Ok(())
+        },
+        || {
+            if is_create
+                && let Some(parent) = abs.parent()
+                && !parent.as_os_str().is_empty()
+                && !parent.exists()
+            {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!("failed to create parent directory {}", parent.display())
+                })?;
+            }
+            crate::write::atomic_write_bytes(abs, &new_bytes)
+        },
+    )
+    .map_err(|err| name_error_with_caller_path(err, &abs.to_string_lossy(), path))?;
+
+    let mut result = super::build_edit_result(
+        &display,
+        String::from_utf8_lossy(&original).into_owned(),
+        String::from_utf8_lossy(&new_bytes).into_owned(),
+        applied,
+        action,
+        None,
+    );
+    result.changed = original != new_bytes;
+    result.backup_session = backup_session;
+    Ok(result)
+}
+
+fn record_missing_parents(backup: &mut crate::backup::BackupSession, path: &Path) {
+    let mut missing = Vec::new();
+    let mut current = path.parent();
+    while let Some(dir) = current {
+        if dir.as_os_str().is_empty() || dir.exists() {
+            break;
+        }
+        missing.push(dir.to_path_buf());
+        current = dir.parent();
+    }
+    for dir in missing.iter().rev() {
+        backup.record_created_dir(dir);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::ApplyMode;
+    use crate::containment::PathGuard;
+    use std::fs;
+
+    fn guard_for(dir: &Path) -> PathGuard {
+        PathGuard::builder(dir.to_path_buf())
+            .allow_temp_directory()
+            .build()
+            .unwrap()
+    }
+
+    fn same_inode(left: &Path, right: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let left_meta = fs::metadata(left).unwrap();
+            let right_meta = fs::metadata(right).unwrap();
+            left_meta.nlink() >= 2
+                && left_meta.ino() == right_meta.ino()
+                && left_meta.dev() == right_meta.dev()
+        }
+        #[cfg(windows)]
+        {
+            let links = |path: &Path| {
+                std::fs::File::open(path)
+                    .and_then(winapi_util::file::information)
+                    .map(|info| info.number_of_links())
+                    .unwrap_or(1)
+            };
+            links(left) >= 2
+                && links(right) >= 2
+                && fs::read(left).unwrap() == fs::read(right).unwrap()
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (left, right);
+            true
+        }
+    }
+
+    #[test]
+    fn file_create_bytes_force_nul_restores_and_keeps_hardlink() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("blob.bin");
+        let link = dir.path().join("blob-link.bin");
+        let original = b"old\0bytes";
+        fs::write(&file, original).unwrap();
+        fs::hard_link(&file, &link).unwrap();
+        let guard = guard_for(dir.path());
+        let result =
+            file_create_bytes(&file, b"new\0bytes", true, ApplyMode::Apply, Some(&guard)).unwrap();
+        assert!(result.applied, "{result:?}");
+        let ts = result.backup_session.expect("backup session");
+        assert_eq!(fs::read(&file).unwrap(), b"new\0bytes");
+        assert_eq!(fs::read(&link).unwrap(), b"new\0bytes");
+        assert!(
+            same_inode(&file, &link),
+            "hardlink sibling must keep the same inode"
+        );
+        crate::backup::restore_session(dir.path(), &ts).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), original);
+        assert_eq!(fs::read(&link).unwrap(), original);
+    }
+
+    #[test]
+    fn file_create_bytes_writes_invalid_utf8() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("raw.bin");
+        let result = file_create_bytes(&file, b"\xff\xfe", false, ApplyMode::Apply, None).unwrap();
+        assert!(result.applied);
+        assert!(result.backup_session.is_some());
+        assert_eq!(fs::read(&file).unwrap(), b"\xff\xfe");
+    }
+
+    #[test]
+    fn file_append_bytes_invalid_utf8_appends() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("note.txt");
+        fs::write(&file, b"hello\n").unwrap();
+        let guard = guard_for(dir.path());
+        let result = file_append_bytes(&file, b"\xff\xfe", ApplyMode::Apply, Some(&guard)).unwrap();
+        assert!(result.applied, "{result:?}");
+        assert_eq!(fs::read(&file).unwrap(), b"hello\n\xff\xfe");
+    }
+
+    #[test]
+    fn file_prepend_bytes_invalid_utf8_prepends() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("note.txt");
+        fs::write(&file, b"hello\n").unwrap();
+        let result = file_prepend_bytes(&file, b"\xff", ApplyMode::Apply, None).unwrap();
+        assert!(result.applied);
+        assert_eq!(fs::read(&file).unwrap(), b"\xffhello\n");
+    }
+
+    #[test]
+    fn file_create_bytes_without_force_is_already_exists() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("blob.bin");
+        fs::write(&file, b"a\0b").unwrap();
+        let err = file_create_bytes(&file, b"\xff", false, ApplyMode::Apply, None).unwrap_err();
+        assert!(crate::fallback::is_already_exists(&err), "{err}");
+        assert_eq!(fs::read(&file).unwrap(), b"a\0b");
+    }
+
+    #[test]
+    fn file_append_bytes_missing_is_not_found() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("missing.txt");
+        let err = file_append_bytes(&file, b"\xff", ApplyMode::Apply, None).unwrap_err();
+        assert!(crate::fallback::is_not_found(&err), "{err}");
+    }
+
+    fn try_symlink_file(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, link).is_ok()
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, link);
+            false
+        }
+    }
+
+    #[test]
+    fn file_append_bytes_symlink_inside_writes_target() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("target.txt");
+        fs::write(&target, b"hello\n").unwrap();
+        let link = dir.path().join("link.txt");
+        if !try_symlink_file(&target, &link) {
+            return;
+        }
+        let guard = guard_for(dir.path());
+        let result = file_append_bytes(&link, b"\xff", ApplyMode::Apply, Some(&guard)).unwrap();
+        assert!(result.applied, "{result:?}");
+        assert_eq!(fs::read(&target).unwrap(), b"hello\n\xff");
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+    }
+
+    #[test]
+    fn file_append_bytes_symlink_outside_target_is_guard_rejected() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let outside = dir
+            .path()
+            .parent()
+            .unwrap()
+            .join(format!("patchloom-bytes-target-{}", std::process::id()));
+        fs::write(&outside, b"secret").unwrap();
+        let link = dir.path().join("link.txt");
+        if !try_symlink_file(&outside, &link) {
+            let _ = fs::remove_file(&outside);
+            return;
+        }
+        let guard = PathGuard::new(
+            dir.path().to_path_buf(),
+            crate::containment::AbsolutePathPolicy::AllowIfContained,
+        )
+        .unwrap();
+        let err = file_append_bytes(&link, b"\xff", ApplyMode::Apply, Some(&guard)).unwrap_err();
+        assert!(crate::fallback::is_guard_rejected(&err), "{err}");
+        assert_eq!(fs::read(&outside).unwrap(), b"secret");
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        let _ = fs::remove_file(&outside);
+    }
+
+    #[test]
+    fn file_create_bytes_outside_guard_is_guard_rejected() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let outside = dir
+            .path()
+            .parent()
+            .unwrap()
+            .join(format!("patchloom-bytes-escape-{}", std::process::id()));
+        let guard = PathGuard::new(
+            dir.path().to_path_buf(),
+            crate::containment::AbsolutePathPolicy::AllowIfContained,
+        )
+        .unwrap();
+        let err = file_create_bytes(&outside, b"\xff", false, ApplyMode::Apply, Some(&guard))
+            .unwrap_err();
+        assert!(crate::fallback::is_guard_rejected(&err), "{err}");
+        assert!(!outside.exists());
+    }
 }
