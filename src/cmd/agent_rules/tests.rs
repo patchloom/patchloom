@@ -41,6 +41,21 @@ fn default_includes_all_sections() {
         "batch value note must warn that double-quoted 2.0 stays a JSON number: {out}"
     );
     assert!(
+        out.contains("fits in neither `i64` nor `u64`")
+            && out.contains("does not round it through a float")
+            && out.contains("leading `+` that fits in `u64` stays an integer"),
+        "batch value note must keep an oversized digit token as text: {out}"
+    );
+    assert!(
+        out.contains("leading export") && out.contains("trailing # comment"),
+        "doc.set catalogue must keep a .env export and trailing comment: {out}"
+    );
+    assert!(
+        out.contains("hashed as the link text")
+            && out.contains("does not match a delete or rename of the link"),
+        "catalogue must say read sha256 does not match a symlink delete or rename: {out}"
+    );
+    assert!(
         out.contains("doc set FILE . VALUE") && out.contains("replaces the whole document"),
         "selector table must say `.` is root for doc set: {out}"
     );

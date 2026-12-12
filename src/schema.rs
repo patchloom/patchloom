@@ -253,7 +253,7 @@ const OPERATION_REGISTRY: &[OpMeta] = &[
     },
     OpMeta {
         name: "file.delete",
-        description: "Delete a file. Default fails with not_found if the path is missing. Set if_exists=true to soft-skip a missing file (no write, success).",
+        description: "Delete a file. Default fails with not_found if the path is missing. Set if_exists=true to soft-skip a missing file (no write, success). When a plan sets expected_sha256, a symlink is hashed as the link text and the target is not opened. Read follows a symlink, so its sha256 is the target text and does not match a delete or rename of the link.",
         tier: Tier::Weak,
         examples: &[
             (
@@ -268,7 +268,7 @@ const OPERATION_REGISTRY: &[OpMeta] = &[
     },
     OpMeta {
         name: "file.rename",
-        description: "Rename (move) a file.",
+        description: "Rename (move) a file. When a plan sets expected_sha256, a symlink is hashed as the link text and the target is not opened. Read follows a symlink, so its sha256 is the target text and does not match a delete or rename of the link.",
         tier: Tier::Weak,
         examples: &[(
             "Rename a file",
@@ -297,7 +297,7 @@ const OPERATION_REGISTRY: &[OpMeta] = &[
     // --- Medium tier ---
     OpMeta {
         name: "doc.set",
-        description: "Set a value at a single concrete selector path in a JSON, JSONC, YAML, TOML, .env, .ini, or .properties file (keys and indexes such as server.port or items.0.v). Parser-backed; output is always valid. Not for predicates or wildcards (items[name=foo].v, items[*].v); use doc.update for multi-match writes. Default creates a missing key and fails with not_found if the file is missing. Set if_exists=true to soft-skip when the file is missing or the selector is not present (does not create the key).",
+        description: "Set a value at a single concrete selector path in a JSON, JSONC, YAML, TOML, .env, .ini, or .properties file (keys and indexes such as server.port or items.0.v). Parser-backed; output is always valid. Not for predicates or wildcards (items[name=foo].v, items[*].v); use doc.update for multi-match writes. Default creates a missing key and fails with not_found if the file is missing. Set if_exists=true to soft-skip when the file is missing or the selector is not present (does not create the key). A .env rewrite keeps a leading export and a trailing # comment, including when the value spans lines or the new value contains a newline.",
         tier: Tier::Medium,
         examples: &[
             (
@@ -472,7 +472,7 @@ const OPERATION_REGISTRY: &[OpMeta] = &[
     },
     OpMeta {
         name: "read",
-        description: "Read file contents with optional line range.",
+        description: "Read file contents with optional line range. When a plan sets expected_sha256, delete and rename hash a symlink as the link text and do not open the target. Read follows a symlink, so its sha256 is the target text and does not match a delete or rename of the link.",
         tier: Tier::Strong,
         examples: &[],
     },
