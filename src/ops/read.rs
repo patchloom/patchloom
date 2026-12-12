@@ -1,3 +1,6 @@
+use anyhow::Context;
+use std::path::Path;
+
 pub(crate) type LineRange = (usize, Option<usize>);
 
 #[cfg(any(feature = "cli", feature = "files"))]
@@ -140,6 +143,55 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         out.push(HEX[(byte & 0xf) as usize] as char);
     }
     out
+}
+
+/// Bytes delete and rename compare for `path` when a plan sets `expected_sha256`.
+///
+/// A symlink is the link text. The target is not opened. A regular file is
+/// the same UTF-8 bytes [`crate::files::load_text_strict`] returns, which is
+/// what `read` hashes. A missing path is an error, not the hash of empty
+/// content (#2792).
+pub(crate) fn delete_rename_hash_bytes(path: &Path) -> anyhow::Result<Vec<u8>> {
+    use crate::ops::file::{PathEntryKind, classify_path_entry};
+    let display = path.to_string_lossy();
+    match classify_path_entry(path) {
+        PathEntryKind::Missing => Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("file not found: {display}"),
+        )
+        .into()),
+        PathEntryKind::RealDirectory => Err(anyhow::Error::new(crate::exit::InvalidInputError {
+            msg: format!("target is not a file: {display}"),
+        })),
+        PathEntryKind::RegularFile => {
+            Ok(crate::files::load_text_strict(path, &display)?.into_bytes())
+        }
+        PathEntryKind::Special => {
+            let meta = std::fs::symlink_metadata(path)?;
+            if meta.file_type().is_symlink() {
+                Ok(symlink_target_bytes(path)?)
+            } else {
+                Err(anyhow::Error::new(crate::exit::InvalidInputError {
+                    msg: format!("target is not a file: {display}"),
+                }))
+            }
+        }
+    }
+}
+
+/// Link text of a symlink. Does not open the target (#2792).
+pub(crate) fn symlink_target_bytes(path: &Path) -> anyhow::Result<Vec<u8>> {
+    let target = std::fs::read_link(path)
+        .with_context(|| format!("failed to read symlink {}", path.display()))?;
+    Ok(target.as_os_str().as_encoded_bytes().to_vec())
+}
+
+/// Hex digest delete and rename compare for `path`.
+///
+/// See [`delete_rename_hash_bytes`]. [`sha256_hex`] stays the raw digest
+/// helper for bytes the caller already has (#2792).
+pub fn sha256_hex_for_delete_rename(path: &Path) -> anyhow::Result<String> {
+    Ok(sha256_hex(&delete_rename_hash_bytes(path)?))
 }
 
 pub(crate) fn hashes_match(content: &[u8], expected: &str) -> bool {
@@ -469,5 +521,62 @@ mod tests {
         let result = select_lines(content, (2, Some(2)));
         assert_eq!(result.content, "next\n");
         assert_eq!(result.total_lines, 2);
+    }
+}
+
+#[cfg(test)]
+mod delete_rename_hash_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn sha256_hex_for_delete_rename_matches_read() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("target.txt");
+        fs::write(&target, b"hello").unwrap();
+        let via_read = crate::api::read(&target, None, None).unwrap();
+        let digest = sha256_hex_for_delete_rename(&target).unwrap();
+        assert_eq!(digest, sha256_hex(via_read.as_bytes()));
+        assert_eq!(digest, sha256_hex(b"hello"));
+    }
+
+    #[test]
+    fn sha256_hex_for_delete_rename_missing_is_not_found() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let missing = dir.path().join("nope.txt");
+        let err = sha256_hex_for_delete_rename(&missing).unwrap_err();
+        assert!(crate::exit::is_io_not_found(&err), "{err}");
+        assert_ne!(err.to_string().len(), 64);
+    }
+
+    #[test]
+    fn sha256_hex_for_delete_rename_symlink_is_link_text() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("target.txt");
+        fs::write(&target, b"hello").unwrap();
+        let link = dir.path().join("link");
+        if !try_symlink(&target, &link) {
+            return;
+        }
+        let digest = sha256_hex_for_delete_rename(&link).unwrap();
+        let link_text = std::fs::read_link(&link).unwrap();
+        assert_eq!(digest, sha256_hex(link_text.as_os_str().as_encoded_bytes()));
+        assert_ne!(digest, sha256_hex(b"hello"));
+    }
+
+    fn try_symlink(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, link).is_ok()
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, link);
+            false
+        }
     }
 }

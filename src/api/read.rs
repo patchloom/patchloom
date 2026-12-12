@@ -2,6 +2,8 @@
 
 use std::path::Path;
 
+pub use crate::ops::read::sha256_hex_for_delete_rename;
+
 /// Read a file's content, optionally restricted to a line range.
 ///
 /// Line numbers are 1-based inclusive. This is a read-only operation.

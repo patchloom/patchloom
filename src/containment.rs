@@ -792,7 +792,7 @@ fn reject_absolute_components(path: &str, p: &Path, root: &Path) -> Result<(), C
 ///
 /// Uses [`safe_canonicalize`] (dunce) so Windows UNC prefixes do not break
 /// containment `starts_with` checks against the PathGuard root.
-fn canonicalize_or_ancestor(path: &Path) -> std::io::Result<PathBuf> {
+pub(crate) fn canonicalize_or_ancestor(path: &Path) -> std::io::Result<PathBuf> {
     // Rewrite //?/C:/... to C:\... before exists/canonicalize. Path::exists
     // accepts that spelling but dunce/std canonicalize can leave a form
     // that does not start_with a drive-letter root (#2320).

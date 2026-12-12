@@ -10,6 +10,7 @@
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
@@ -18,6 +19,58 @@ use crate::containment::PathGuard;
 
 /// Directory name under the project root.
 pub const BACKUP_DIR: &str = ".patchloom/backups";
+
+/// Marker file in an external backup store (sessions live in that directory).
+const STORE_MARKER: &str = ".patchloom-store";
+
+/// Bytes written to [`STORE_MARKER`]. Listing treats a store as flat only
+/// when the marker matches, so a project root is not scanned by accident.
+const STORE_MARKER_BYTES: &[u8] = b"patchloom-backup-store\n";
+
+thread_local! {
+    static BACKUP_STORE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+/// While this guard is alive, [`BackupSession::new`] writes sessions into
+/// `store` when that directory is outside the project.
+///
+/// A store inside the project keeps `<project>/.patchloom/backups`. Bind the
+/// guard for the whole apply (`let _hold = ...`). `let _ =` drops it
+/// immediately. [`with_backup_store`] is the shorter form (#2791).
+#[must_use = "the store applies only while this guard is alive; bind it with `let _hold`"]
+pub struct BackupStoreGuard {
+    prev: Option<PathBuf>,
+}
+
+impl BackupStoreGuard {
+    /// Point later [`BackupSession::new`] calls on this thread at `store`.
+    pub fn install(store: &Path) -> Self {
+        let prev = BACKUP_STORE.with(|slot| slot.borrow_mut().replace(store.to_path_buf()));
+        Self { prev }
+    }
+}
+
+impl Drop for BackupStoreGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        BACKUP_STORE.with(|slot| *slot.borrow_mut() = prev);
+    }
+}
+
+/// Run `body` with backup sessions stored under `store`.
+///
+/// Apply calls [`BackupSession::new`]. This guard makes that write
+/// `<store>/<timestamp>` when `store` is outside the project, and records
+/// the project root in the session manifest. A store inside the project
+/// keeps today's `.patchloom/backups` layout (#2791).
+pub fn with_backup_store<T>(store: &Path, body: impl FnOnce() -> T) -> T {
+    let _guard = BackupStoreGuard::install(store);
+    body()
+}
+
+fn active_backup_store() -> Option<PathBuf> {
+    BACKUP_STORE.with(|slot| slot.borrow().clone())
+}
 
 /// Sidecar written only by [`BackupSession::finalize`].
 ///
@@ -138,6 +191,24 @@ pub struct Manifest {
     pub created_dirs: Vec<String>,
 }
 
+/// On-disk manifest. `project_root` is set only for an external store so
+/// restore can find the tree the files belong to. Old manifests omit it.
+#[derive(Serialize)]
+struct ManifestOnDisk<'a> {
+    #[serde(flatten)]
+    manifest: &'a Manifest,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_root: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ManifestOnDiskOwned {
+    #[serde(flatten)]
+    manifest: Manifest,
+    #[serde(default)]
+    project_root: Option<String>,
+}
+
 /// Convert a file path into a safe relative path for use inside a backup session.
 ///
 /// If the file is under the project root, returns the relative path. Otherwise,
@@ -241,14 +312,52 @@ pub struct BackupSession {
     timestamp: String,
     entries: Vec<ManifestEntry>,
     created_dirs: Vec<String>,
+    /// Project root written into manifest.json when the session is not under
+    /// `<project>/.patchloom/backups`.
+    recorded_project_root: Option<PathBuf>,
 }
 
 impl BackupSession {
-    /// Start a new backup session. Creates the session directory and prunes
-    /// stale backups older than 7 days.
+    /// Start a new backup session under `<project_root>/.patchloom/backups`.
+    ///
+    /// Creates the session directory and prunes stale backups older than 7
+    /// days. When [`BackupStoreGuard`] is installed and the store is outside
+    /// `project_root`, the session is `<store>/<timestamp>` instead (#2791).
     pub fn new(project_root: &Path) -> anyhow::Result<Self> {
+        let store = active_backup_store();
+        Self::open(project_root, store.as_deref())
+    }
+
+    /// Start a session for `project_root` stored at `store`.
+    ///
+    /// `store` outside the project writes `<store>/<timestamp>` and records
+    /// `project_root` in the manifest. `store` inside the project keeps
+    /// `<project_root>/.patchloom/backups/<timestamp>` (#2791).
+    pub fn with_store(project_root: &Path, store: &Path) -> anyhow::Result<Self> {
+        Self::open(project_root, Some(store))
+    }
+
+    fn open(project_root: &Path, store: Option<&Path>) -> anyhow::Result<Self> {
         let timestamp = new_session_id();
-        let session_dir = project_root.join(BACKUP_DIR).join(&timestamp);
+        let external = match store {
+            Some(store) if !store_is_inside_project(store, project_root) => {
+                Some(store.to_path_buf())
+            }
+            _ => None,
+        };
+        let (session_parent, recorded_project_root) = if let Some(store) = external {
+            std::fs::create_dir_all(&store)
+                .with_context(|| format!("failed to create backup store {}", store.display()))?;
+            let marker = store.join(STORE_MARKER);
+            if std::fs::read(&marker).ok().as_deref() != Some(STORE_MARKER_BYTES) {
+                std::fs::write(&marker, STORE_MARKER_BYTES)
+                    .with_context(|| format!("failed to mark backup store {}", store.display()))?;
+            }
+            (store, Some(canonical_project_root(project_root)))
+        } else {
+            (project_root.join(BACKUP_DIR), None)
+        };
+        let session_dir = session_parent.join(&timestamp);
         std::fs::create_dir_all(&session_dir)
             .with_context(|| format!("failed to create backup dir {}", session_dir.display()))?;
 
@@ -261,7 +370,11 @@ impl BackupSession {
         }
 
         // Best-effort prune of old backups; ignore errors.
-        let _ = prune_old_backups(project_root);
+        if recorded_project_root.is_some() {
+            let _ = prune_backup_dir(&session_parent);
+        } else {
+            let _ = prune_old_backups(project_root);
+        }
 
         Ok(Self {
             session_dir,
@@ -269,6 +382,7 @@ impl BackupSession {
             timestamp,
             entries: Vec::new(),
             created_dirs: Vec::new(),
+            recorded_project_root,
         })
     }
 
@@ -410,7 +524,13 @@ impl BackupSession {
         };
 
         let manifest_path = self.session_dir.join("manifest.json");
-        let json = serde_json::to_string_pretty(&manifest)?;
+        let json = serde_json::to_string_pretty(&ManifestOnDisk {
+            manifest: &manifest,
+            project_root: self
+                .recorded_project_root
+                .as_ref()
+                .map(|root| root.to_string_lossy().into_owned()),
+        })?;
         std::fs::write(&manifest_path, json)
             .with_context(|| format!("failed to write manifest {}", manifest_path.display()))?;
 
@@ -504,6 +624,10 @@ pub fn find_backup_roots(path: &Path) -> Vec<PathBuf> {
 
 /// List available backup sessions, most recent first.
 ///
+/// Pass a project root, or an external store from [`BackupSession::with_store`]
+/// or [`with_backup_store`]. An external store lists `<store>/<timestamp>`
+/// (#2791).
+///
 /// Session directories without a readable `manifest.json` (or with corrupt
 /// JSON) are omitted. This helper does not print. CLI `undo --list` puts
 /// listing warnings on the JSON envelope or a `--jsonl` trailer.
@@ -539,7 +663,9 @@ fn corrupted_manifest_warning(manifest_path: &Path, err: &impl std::fmt::Display
 /// Collect sessions plus listing warnings (missing/corrupt/unreadable
 /// manifests, dropped `read_dir` dirents). Does not print.
 fn collect_listed_sessions(project_root: &Path) -> anyhow::Result<(Vec<Manifest>, Vec<String>)> {
-    let backup_dir = project_root.join(BACKUP_DIR);
+    let Some(backup_dir) = backup_listing_dir(project_root) else {
+        return Ok((Vec::new(), Vec::new()));
+    };
     if !backup_dir.exists() {
         return Ok((Vec::new(), Vec::new()));
     }
@@ -781,12 +907,16 @@ pub fn restore_path_from_latest_backup(project_root: &Path, path: &Path) -> anyh
     // Match the same relative form used when writing the manifest. Exact
     // match only: bare file-name matching would restore the wrong session
     // when two paths share a basename under the same project root.
-    let rel = sanitize_rel_path(path, project_root);
-    let rel_str = rel.to_string_lossy();
-    let abs_str = path.to_string_lossy();
-
+    // An external store records the project root in the manifest. Sanitize
+    // against that root, not the store, or `a.txt` never matches (#2791).
     for manifest in &sessions {
-        let hit = manifest
+        let session_dir = session_dir_under_backup(project_root, &manifest.timestamp)?;
+        let (full, recorded) = load_session_manifest(&session_dir, &manifest.timestamp)?;
+        let root = project_root_for_restore(project_root, recorded);
+        let rel = sanitize_rel_path(path, &root);
+        let rel_str = rel.to_string_lossy();
+        let abs_str = path.to_string_lossy();
+        let hit = full
             .entries
             .iter()
             .any(|e| e.path == rel_str || e.path == abs_str);
@@ -798,6 +928,8 @@ pub fn restore_path_from_latest_backup(project_root: &Path, path: &Path) -> anyh
 }
 
 /// Restore one path from a specific backup session (exact path match only).
+///
+/// `project_root` may be the project or an external backup store (#2791).
 ///
 /// Unlike [`restore_session`], sibling files in the same session are left
 /// untouched. Missing session is an error; session present but path absent
@@ -820,15 +952,9 @@ pub fn restore_path_from_session_with_guard(
     guard: Option<&PathGuard>,
 ) -> anyhow::Result<bool> {
     let session_dir = session_dir_under_backup(project_root, session_timestamp)?;
-    let manifest_path = session_dir.join("manifest.json");
-
-    let content = std::fs::read_to_string(&manifest_path).with_context(|| {
-        format!(
-            "no backup session found for {session_timestamp} (use `patchloom undo --list` to see available sessions)"
-        )
-    })?;
-    let manifest: Manifest = serde_json::from_str(&content)
-        .with_context(|| format!("parsing backup manifest for session {session_timestamp}"))?;
+    let (manifest, recorded) = load_session_manifest(&session_dir, session_timestamp)?;
+    let project_root_buf = project_root_for_restore(project_root, recorded);
+    let project_root = project_root_buf.as_path();
 
     let rel = sanitize_rel_path(path, project_root);
     let rel_str = rel.to_string_lossy();
@@ -988,6 +1114,9 @@ fn restore_live_case_only_pair(
 
 /// Restore a specific backup session, returning the number of files restored.
 ///
+/// `project_root` may be the project or an external backup store. A store
+/// session restores into the project root recorded in the manifest (#2791).
+///
 /// Uncontained (no [`PathGuard`]). Legitimate `__external__*` entries from a
 /// real [`BackupSession`] still restore. Use
 /// [`restore_session_with_guard`] for `--contain` / MCP / library hosts.
@@ -1006,12 +1135,9 @@ pub fn restore_session_with_guard(
     guard: Option<&PathGuard>,
 ) -> anyhow::Result<usize> {
     let session_dir = session_dir_under_backup(project_root, timestamp)?;
-    let manifest_path = session_dir.join("manifest.json");
-
-    let content = std::fs::read_to_string(&manifest_path)
-        .with_context(|| format!("no backup session found for {timestamp} (use `patchloom undo --list` to see available sessions)"))?;
-    let manifest: Manifest = serde_json::from_str(&content)
-        .with_context(|| format!("parsing backup manifest for session {timestamp}"))?;
+    let (manifest, recorded) = load_session_manifest(&session_dir, timestamp)?;
+    let project_root_buf = project_root_for_restore(project_root, recorded);
+    let project_root = project_root_buf.as_path();
 
     // Phase 1: validate all entries and required blobs before any mutation so
     // a missing blob cannot leave a half-undone tree.
@@ -1154,6 +1280,8 @@ pub fn restore_session_with_guard(
 
 /// Remove a consumed backup session directory so subsequent `undo` calls
 /// reach older sessions instead of replaying the same one.
+///
+/// `project_root` may be the project or an external backup store (#2791).
 pub fn remove_session(project_root: &Path, timestamp: &str) -> anyhow::Result<()> {
     let session_dir = session_dir_under_backup(project_root, timestamp)?;
     if session_dir.is_dir() {
@@ -1183,41 +1311,16 @@ fn validate_session_id(timestamp: &str) -> Result<(), String> {
     }
 }
 
-fn session_dir_under_backup(project_root: &Path, timestamp: &str) -> anyhow::Result<PathBuf> {
+fn session_dir_under_backup(root_or_store: &Path, timestamp: &str) -> anyhow::Result<PathBuf> {
     validate_session_id(timestamp).map_err(|reason| {
         anyhow::Error::new(crate::exit::InvalidInputError {
             msg: format!("invalid backup session id '{timestamp}': {reason}"),
         })
     })?;
-    let backup_dir = project_root.join(BACKUP_DIR);
-    let session_dir = backup_dir.join(timestamp);
-    if session_dir
-        .parent()
-        .is_none_or(|parent| parent != backup_dir.as_path())
-    {
-        return Err(crate::exit::InvalidInputError {
-            msg: format!(
-                "backup session '{timestamp}' is not under {}",
-                backup_dir.display()
-            ),
-        }
-        .into());
+    if let Some(found) = find_existing_session(root_or_store, timestamp)? {
+        return Ok(found);
     }
-    if session_dir.exists() {
-        let backup_canon = crate::containment::safe_canonicalize(&backup_dir).unwrap_or(backup_dir);
-        let session_canon =
-            crate::containment::safe_canonicalize(&session_dir).unwrap_or(session_dir.clone());
-        if session_canon == backup_canon
-            || !session_canon.starts_with(&backup_canon)
-            || session_canon == project_root
-        {
-            return Err(crate::exit::InvalidInputError {
-                msg: format!("backup session '{timestamp}' resolves outside the backup directory"),
-            }
-            .into());
-        }
-    }
-    Ok(session_dir)
+    contained_session_dir(&root_or_store.join(BACKUP_DIR), timestamp, root_or_store)
 }
 
 /// Why `__external__*` restore must not trust this session.
@@ -1412,13 +1515,148 @@ fn resolve_restore_path(project_root: &Path, entry_path: &str) -> PathBuf {
     }
 }
 
+fn canonical_project_root(project_root: &Path) -> PathBuf {
+    let opened = crate::containment::prefer_openable_path(project_root);
+    if let Ok(canon) = crate::containment::safe_canonicalize(&opened) {
+        return dunce::simplified(&canon).to_path_buf();
+    }
+    dunce::simplified(&opened).to_path_buf()
+}
+
+fn simplified_path(path: &Path) -> PathBuf {
+    let opened = crate::containment::prefer_openable_path(path);
+    // A missing store must use the same ancestor walk as containment.
+    // Canonicalizing only when the path exists compares a long project
+    // path with the lexical store path (`/tmp` vs `/private/tmp`, or a
+    // not-yet-created directory inside the project).
+    if let Ok(canon) = crate::containment::canonicalize_or_ancestor(&opened) {
+        return dunce::simplified(&canon).to_path_buf();
+    }
+    dunce::simplified(&opened).to_path_buf()
+}
+
+/// True when `store` is the project or a directory inside it.
+fn store_is_inside_project(store: &Path, project: &Path) -> bool {
+    let store = simplified_path(store);
+    let project = simplified_path(project);
+    store == project || store.starts_with(&project)
+}
+
+fn is_store_marker(dir: &Path) -> bool {
+    std::fs::read(dir.join(STORE_MARKER)).ok().as_deref() == Some(STORE_MARKER_BYTES)
+}
+
+/// `.patchloom/backups` when that tree exists. Otherwise the directory itself
+/// when it is an external store. A plain project with no backups stays empty.
+fn backup_listing_dir(root_or_store: &Path) -> Option<PathBuf> {
+    let nested = root_or_store.join(BACKUP_DIR);
+    if nested.is_dir() {
+        return Some(nested);
+    }
+    if is_store_marker(root_or_store) {
+        return Some(root_or_store.to_path_buf());
+    }
+    None
+}
+
+fn load_session_manifest(
+    session_dir: &Path,
+    timestamp: &str,
+) -> anyhow::Result<(Manifest, Option<PathBuf>)> {
+    let manifest_path = session_dir.join("manifest.json");
+    let content = std::fs::read_to_string(&manifest_path).with_context(|| {
+        format!(
+            "no backup session found for {timestamp} (use `patchloom undo --list` to see available sessions)"
+        )
+    })?;
+    let on_disk: ManifestOnDiskOwned = serde_json::from_str(&content)
+        .with_context(|| format!("parsing backup manifest for session {timestamp}"))?;
+    let root = on_disk
+        .project_root
+        .filter(|raw| !raw.is_empty())
+        .map(PathBuf::from);
+    Ok((on_disk.manifest, root))
+}
+
+fn project_root_for_restore(root_or_store: &Path, recorded: Option<PathBuf>) -> PathBuf {
+    recorded.unwrap_or_else(|| root_or_store.to_path_buf())
+}
+
+fn contained_session_dir(
+    backup_dir: &Path,
+    timestamp: &str,
+    root_or_store: &Path,
+) -> anyhow::Result<PathBuf> {
+    let session_dir = backup_dir.join(timestamp);
+    if session_dir
+        .parent()
+        .is_none_or(|parent| parent != backup_dir)
+    {
+        return Err(crate::exit::InvalidInputError {
+            msg: format!(
+                "backup session '{timestamp}' is not under {}",
+                backup_dir.display()
+            ),
+        }
+        .into());
+    }
+    if session_dir.exists() {
+        let backup_canon = crate::containment::safe_canonicalize(backup_dir)
+            .unwrap_or_else(|_| backup_dir.to_path_buf());
+        let session_canon = crate::containment::safe_canonicalize(&session_dir)
+            .unwrap_or_else(|_| session_dir.clone());
+        if session_canon == backup_canon
+            || !session_canon.starts_with(&backup_canon)
+            || session_canon == root_or_store
+        {
+            return Err(crate::exit::InvalidInputError {
+                msg: format!("backup session '{timestamp}' resolves outside the backup directory"),
+            }
+            .into());
+        }
+    }
+    Ok(session_dir)
+}
+
+fn find_existing_session(root_or_store: &Path, timestamp: &str) -> anyhow::Result<Option<PathBuf>> {
+    let mut parents = Vec::new();
+    parents.push(root_or_store.join(BACKUP_DIR));
+    if is_store_marker(root_or_store)
+        || root_or_store
+            .join(timestamp)
+            .join("manifest.json")
+            .is_file()
+    {
+        parents.push(root_or_store.to_path_buf());
+    }
+    if let Some(store) = active_backup_store()
+        && store != root_or_store
+        && !store_is_inside_project(&store, root_or_store)
+    {
+        parents.push(store);
+    }
+    for parent in parents {
+        if parent.join(timestamp).join("manifest.json").is_file() {
+            return Ok(Some(contained_session_dir(
+                &parent,
+                timestamp,
+                root_or_store,
+            )?));
+        }
+    }
+    Ok(None)
+}
+
 /// Prune backup sessions older than 7 days.
 ///
 /// Uses the creation timestamp embedded in the session directory name
 /// (nanoseconds since UNIX epoch) instead of filesystem mtime, which can
 /// be updated by file operations like `patchloom undo`.
 pub fn prune_old_backups(project_root: &Path) -> anyhow::Result<usize> {
-    let backup_dir = project_root.join(BACKUP_DIR);
+    prune_backup_dir(&project_root.join(BACKUP_DIR))
+}
+
+fn prune_backup_dir(backup_dir: &Path) -> anyhow::Result<usize> {
     if !backup_dir.exists() {
         return Ok(0);
     }
@@ -1429,7 +1667,7 @@ pub fn prune_old_backups(project_root: &Path) -> anyhow::Result<usize> {
     let max_age = std::time::Duration::from_secs(PRUNE_DAYS * 24 * 60 * 60);
 
     let mut pruned = 0;
-    for entry in std::fs::read_dir(&backup_dir)?.filter_map(|e| e.ok()) {
+    for entry in std::fs::read_dir(backup_dir)?.filter_map(|e| e.ok()) {
         let name = entry.file_name();
         let dir_name = name.to_string_lossy();
         // Session directories are named "{nanos}_{pid}_{seq}" (older
@@ -3283,5 +3521,119 @@ mod tests {
             dest.symlink_metadata().unwrap().file_type().is_symlink(),
             "dest entry must remain a symlink"
         );
+    }
+
+    #[test]
+    fn backup_store_outside_project_apply_skips_patchloom() {
+        let project = TempDir::new().unwrap();
+        let store = TempDir::new().unwrap();
+        let file = project.path().join("a.txt");
+        std::fs::write(&file, "old\n").unwrap();
+        let result = with_backup_store(store.path(), || {
+            crate::api::replace_text(
+                &file,
+                "old",
+                "new",
+                &crate::api::ReplaceOptions::default(),
+                crate::api::ApplyMode::Apply,
+                None,
+            )
+        })
+        .unwrap();
+        assert!(result.applied, "{result:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new\n");
+        assert!(
+            !project.path().join(".patchloom").exists(),
+            "project must not gain .patchloom"
+        );
+        let sessions = list_sessions(store.path()).unwrap();
+        assert_eq!(sessions.len(), 1);
+        let ts = sessions[0].timestamp.clone();
+        let raw = std::fs::read_to_string(store.path().join(&ts).join("manifest.json")).unwrap();
+        assert!(raw.contains("project_root"), "{raw}");
+        assert!(restore_path_from_session(store.path(), &ts, &file).unwrap());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "old\n");
+        std::fs::write(&file, "new\n").unwrap();
+        assert!(restore_session(store.path(), &ts).unwrap() >= 1);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "old\n");
+        assert!(!project.path().join(".patchloom").exists());
+        remove_session(store.path(), &ts).unwrap();
+        assert!(!store.path().join(&ts).exists());
+    }
+
+    #[test]
+    fn backup_store_inside_project_keeps_dot_patchloom() {
+        let project = TempDir::new().unwrap();
+        let store = project.path().join("nested");
+        std::fs::create_dir(&store).unwrap();
+        let file = project.path().join("a.txt");
+        std::fs::write(&file, "old\n").unwrap();
+        let mut session = BackupSession::with_store(project.path(), &store).unwrap();
+        session.save_before_write(&file).unwrap();
+        let ts = session.finalize().unwrap().unwrap();
+        assert!(project.path().join(BACKUP_DIR).join(&ts).is_dir());
+        assert!(!store.join(&ts).exists());
+        assert!(!is_store_marker(&store));
+        std::fs::write(&file, "new\n").unwrap();
+        assert!(restore_session(project.path(), &ts).unwrap() >= 1);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "old\n");
+    }
+
+    #[test]
+    fn backup_store_missing_inside_project_keeps_dot_patchloom() {
+        let project = TempDir::new().unwrap();
+        let store = project.path().join("not-created");
+        assert!(!store.exists());
+        let file = project.path().join("a.txt");
+        std::fs::write(&file, "old\n").unwrap();
+        let mut session = BackupSession::with_store(project.path(), &store).unwrap();
+        session.save_before_write(&file).unwrap();
+        let ts = session.finalize().unwrap().unwrap();
+        assert!(project.path().join(BACKUP_DIR).join(&ts).is_dir());
+        assert!(
+            !store.exists(),
+            "a missing store inside the project must not be created as a flat store"
+        );
+    }
+
+    #[test]
+    fn backup_store_dotdot_outside_is_external() {
+        let project = TempDir::new().unwrap();
+        let store = project
+            .path()
+            .join("..")
+            .join(format!("patchloom-ext-store-{}", std::process::id()));
+        assert!(!store.exists());
+        let file = project.path().join("a.txt");
+        std::fs::write(&file, "old\n").unwrap();
+        let mut session = BackupSession::with_store(project.path(), &store).unwrap();
+        session.save_before_write(&file).unwrap();
+        let ts = session.finalize().unwrap().unwrap();
+        assert!(store.join(&ts).join("manifest.json").is_file());
+        assert!(!project.path().join(".patchloom").exists());
+        let _ = std::fs::remove_dir_all(&store);
+    }
+
+    #[test]
+    fn backup_store_latest_backup_restores_project_file() {
+        let project = TempDir::new().unwrap();
+        let store = TempDir::new().unwrap();
+        let file = project.path().join("a.txt");
+        std::fs::write(&file, "old\n").unwrap();
+        with_backup_store(store.path(), || {
+            crate::api::replace_text(
+                &file,
+                "old",
+                "new",
+                &crate::api::ReplaceOptions::default(),
+                crate::api::ApplyMode::Apply,
+                None,
+            )
+            .unwrap();
+        });
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new\n");
+        assert!(restore_path_from_latest_backup(store.path(), &file).unwrap());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "old\n");
+        assert!(!project.path().join(".patchloom").exists());
     }
 }

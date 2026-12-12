@@ -935,7 +935,15 @@ pub(crate) fn atomic_create_new(
 pub(crate) fn atomic_write(path: &Path, content: &str, policy: &WritePolicy) -> anyhow::Result<()> {
     policy.refuse_unsupported_charset()?;
     let final_content = apply_policy(content, policy);
+    atomic_write_bytes(path, final_content.as_bytes())
+}
 
+/// Write `content` without text policy.
+///
+/// Same symlink resolution and hardlink-preserving commit as [`atomic_write`].
+/// Byte create, append, and prepend use this so a non-UTF-8 payload is not
+/// rejected as text before the commit (#2790).
+pub(crate) fn atomic_write_bytes(path: &Path, content: &[u8]) -> anyhow::Result<()> {
     // Resolve live symlinks: write to the target file, not the symlink entry
     // (#1230). Without this, persist() (rename) replaces the symlink directory
     // entry with a regular file, destroying the symlink and leaving the target
@@ -983,7 +991,7 @@ pub(crate) fn atomic_write(path: &Path, content: &str, policy: &WritePolicy) -> 
         && meta.is_file()
         && hard_link_count(write_path, meta) > 1
     {
-        return write_preserving_hardlinks(write_path, final_content.as_bytes(), original_perms);
+        return write_preserving_hardlinks(write_path, content, original_perms);
     }
 
     let dest = persist_dest(write_path);
@@ -995,7 +1003,7 @@ pub(crate) fn atomic_write(path: &Path, content: &str, policy: &WritePolicy) -> 
     let tmp = NamedTempFile::new_in(parent)
         .with_context(|| format!("failed to create tempfile in {}", parent.display()))?;
 
-    std::fs::write(tmp.path(), final_content.as_bytes())
+    std::fs::write(tmp.path(), content)
         .with_context(|| format!("failed to write to tempfile {}", tmp.path().display()))?;
 
     // Copy NTFS MOTW onto the tempfile before applying dest permissions.
