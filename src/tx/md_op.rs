@@ -6,6 +6,14 @@ use crate::ops::md::{
 };
 use crate::plan::Operation;
 
+fn resolve_md_path(tx: &TxState<'_>, path: &str) -> anyhow::Result<std::path::PathBuf> {
+    let joined = tx.cwd.join(path);
+    // Collapse `..` after a directory symlink before the read. A lexical
+    // decoy must not be edited and then written onto the resolved file.
+    crate::containment::path_for_io_entry(&joined)
+        .map_err(|err| anyhow::anyhow!("failed to resolve path {path}: {err}"))
+}
+
 /// Apply a markdown heading operation (read file, transform, write back).
 ///
 /// Five of the six md operations follow an identical pattern: resolve path,
@@ -19,7 +27,7 @@ fn apply_md_heading_op(
     op: impl FnOnce(&str, &str, &str) -> Result<String, crate::ops::md::SectionError>,
     _err_label: &str,
 ) -> anyhow::Result<()> {
-    let file_path = tx.cwd.join(path);
+    let file_path = resolve_md_path(tx, path)?;
     // Sole binary must not surface as heading no_matches (NUL is valid UTF-8).
     crate::ops::file::ensure_not_binary_file(&file_path, path)?;
     let file_content = read_file_content(tx.pending, tx.existed_before, &file_path)?;
@@ -93,7 +101,7 @@ pub(crate) fn execute_md_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::Res
         }
 
         Operation::MdTableAppend { path, heading, row } => {
-            let file_path = tx.cwd.join(path);
+            let file_path = resolve_md_path(tx, path)?;
             crate::ops::file::ensure_not_binary_file(&file_path, path)?;
             let file_content = read_file_content(tx.pending, tx.existed_before, &file_path)?;
             let (body_start, body_end) = crate::ops::md::find_section(file_content, heading)
@@ -127,8 +135,8 @@ pub(crate) fn execute_md_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::Res
                 }
             };
             let dest_path_str = to.as_deref().unwrap_or(path.as_str());
-            let source_path = tx.cwd.join(path);
-            let dest_path = tx.cwd.join(dest_path_str);
+            let source_path = resolve_md_path(tx, path)?;
+            let dest_path = resolve_md_path(tx, dest_path_str)?;
             crate::ops::file::ensure_not_binary_file(&source_path, path)?;
             if dest_path != source_path {
                 crate::ops::file::ensure_not_binary_file(&dest_path, dest_path_str)?;
@@ -159,7 +167,7 @@ pub(crate) fn execute_md_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::Res
         }
 
         Operation::MdDedupeHeadings { path } => {
-            let file_path = tx.cwd.join(path);
+            let file_path = resolve_md_path(tx, path)?;
             crate::ops::file::ensure_not_binary_file(&file_path, path)?;
             let file_content = read_file_content(tx.pending, tx.existed_before, &file_path)?;
             let (new_content, _removed) = dedupe_headings_in(file_content);
@@ -167,7 +175,7 @@ pub(crate) fn execute_md_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::Res
         }
 
         Operation::MdLintAgents { path } => {
-            let file_path = tx.cwd.join(path);
+            let file_path = resolve_md_path(tx, path)?;
             crate::ops::file::ensure_not_binary_file(&file_path, path)?;
             let content = read_file_content(tx.pending, tx.existed_before, &file_path)?;
             let issues = crate::ops::md::lint_agents_content(content);
