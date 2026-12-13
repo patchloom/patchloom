@@ -319,7 +319,7 @@ These are the main entry points. If you are deciding between commands, start her
 
 - **What it does:** Creates a file from literal content or stdin. Exactly one of `--content` or `--stdin` is required. Passing both is rejected with `--content and --stdin cannot be combined`, and passing neither is rejected with `either --content or --stdin must be provided`. Directory targets are rejected in all modes. When combined with `--confirm` and `--json` or `--jsonl`, the structured output includes `applied: true|false` so callers can tell whether the prompt was accepted.
 - **Use when:** Generating a new tracked file is the whole task, or one step in a larger transaction. For AI agents creating a single file, native file creation tools are typically faster; use `file.create` inside `tx` plans when bundling with other edits.
-- **Failure behavior:** Existing file without `--force` exits `1` with `error_kind: "already_exists"`; bad flags/non-file targets use `invalid_input`. On Windows, a trailing `\` or `/` on the dest is the same dest without those slashes (`keep.txt\\` is `keep.txt`), so an existing file is `already_exists` and is not unlinked. Pre-write failures under `--json`/`--jsonl` set `applied: false`.
+- **Failure behavior:** Existing file without `--force` exits `1` with `error_kind: "already_exists"`. A symlink destination is not overwritten, and the message does not say to pass `--force`. Bad flags and non-file targets use `invalid_input`. On Windows, a trailing `\` or `/` on the dest is the same dest without those slashes (`keep.txt\\` is `keep.txt`), so an existing file is `already_exists` and is not unlinked. Pre-write failures under `--json`/`--jsonl` set `applied: false`.
 - **Prefer instead:** Use `doc`, `md`, or `replace` when the file already exists and only needs edits.
 - **Related:** `delete`, `tx file.create`
 
@@ -335,9 +335,9 @@ These are the main entry points. If you are deciding between commands, start her
 <!-- ref:command:rename -->
 ## `rename`
 
-- **What it does:** Moves (renames) a file, real directory, symlink, FIFO, socket, or device node from one path to another. Files and real directories can be renamed. Destination exists without `--force` is `already_exists`. Symlinks (including dangling and symlink-to-dir) are moved as directory entries without following the target, so write policies never rewrite the link target. When combined with `--confirm` and `--json` or `--jsonl`, the structured output includes `applied: true|false` so callers can tell whether the prompt was accepted.
+- **What it does:** Moves (renames) a file, real directory, symlink, FIFO, socket, or device node from one path to another. Files and real directories can be renamed. An existing file destination without `--force` is `already_exists`. A directory rename does not overwrite, and renaming a file onto a directory is `invalid_input`. Symlinks (including dangling and symlink-to-dir) are moved as directory entries without following the target, so write policies never rewrite the link target. When combined with `--confirm` and `--json` or `--jsonl`, the structured output includes `applied: true|false` so callers can tell whether the prompt was accepted.
 - **Use when:** A file or directory needs to be relocated and no other atomic edits are needed. Use `file.rename` inside `tx` plans when bundling with other edits.
-- **Failure behavior:** Missing source exits `1` with `error_kind: "not_found"`; destination exists without `--force` uses `already_exists`. Pre-write failures under `--json`/`--jsonl` set `applied: false`.
+- **Failure behavior:** Missing source exits `1` with `error_kind: "not_found"`. An existing file destination without `--force` uses `already_exists`. Directory rename does not overwrite. A directory destination for a file rename is `invalid_input`. Pre-write failures under `--json`/`--jsonl` set `applied: false`.
 - **Prefer instead:** Use `tx file.rename` when the rename must be bundled atomically with other changes.
 - **Related:** `create`, `delete`, `tx file.rename`
 

@@ -184,6 +184,32 @@ fn file_append_bytes_unreadable_is_invalid_input() {
     assert_eq!(std::fs::read(&file).unwrap(), b"hello");
 }
 
+#[test]
+fn file_create_bytes_symlink_does_not_suggest_force() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let target = dir.path().join("target.txt");
+    let link = dir.path().join("link.txt");
+    std::fs::write(&target, b"keep").unwrap();
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&target, &link).is_ok();
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_file(&target, &link).is_ok();
+    #[cfg(not(any(unix, windows)))]
+    let linked = false;
+    if !linked {
+        return;
+    }
+    let err = file_create_bytes(&link, b"new", false, ApplyMode::Apply, None).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        crate::exit::is_already_exists(&err),
+        "symlink entry is already_exists, got {msg}"
+    );
+    assert!(msg.contains("not overwritten"), "{msg}");
+    assert!(!msg.contains("force"), "{msg}");
+    assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+}
+
 fn restore_mode(path: &Path) {
     #[cfg(unix)]
     {
