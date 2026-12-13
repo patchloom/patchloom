@@ -30,7 +30,11 @@ pub fn run(mut args: DeleteArgs, global: &GlobalFlags) -> anyhow::Result<u8> {
     crate::verbose!("delete: file={}", args.file);
     let cwd = global.resolve_cwd()?;
     args.file = global.rewrite_user_path_arg_entry(&cwd, &args.file)?;
+    // Collapse `..` after a directory symlink before the exists check.
+    // The joined spelling is not the file Windows opens.
     let path = cwd.join(&args.file);
+    let path = crate::containment::path_for_io_entry(&path)
+        .map_err(|err| anyhow::anyhow!("failed to resolve path {}: {err}", args.file))?;
 
     // One classify: dangling ok; real directories refuse; no follow (#2087).
     use crate::ops::file::{PathEntryKind, classify_path_entry};
@@ -104,6 +108,62 @@ mod tests {
         let code = run(make_args(&file.to_string_lossy()), &global).unwrap();
         assert_eq!(code, exit::SUCCESS);
         assert!(!file.exists(), "--apply should delete the file");
+    }
+
+    /// `sub/../../..` after a directory symlink is the resolved file.
+    /// Windows classifies the lexical spelling, which is not that file.
+    #[test]
+    fn delete_dotdot_through_dir_symlink_removes_resolved_file() {
+        let sandbox = TempDir::new().unwrap();
+        let mut proj = sandbox.path().to_path_buf();
+        for name in ["d1", "d2", "d3", "d4", "d5", "d6"] {
+            proj.push(name);
+        }
+        proj.push("proj");
+        let nested = proj.join("a").join("b").join("c").join("d").join("e");
+        std::fs::create_dir_all(&nested).unwrap();
+        let inside = proj.join("inside.txt");
+        std::fs::write(&inside, "payload").unwrap();
+        let link = proj.join("sub");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&nested, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&nested, &link).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+        if !linked {
+            return;
+        }
+        let mut rel = std::path::PathBuf::from("sub");
+        for _ in 0..5 {
+            rel.push("..");
+        }
+        rel.push("inside.txt");
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        let lexical = {
+            let mut out = std::path::PathBuf::new();
+            for component in proj.join(&rel).components() {
+                match component {
+                    std::path::Component::ParentDir => {
+                        out.pop();
+                    }
+                    std::path::Component::CurDir => {}
+                    other => out.push(other),
+                }
+            }
+            out
+        };
+        assert!(lexical.starts_with(sandbox.path()) && !lexical.starts_with(&proj));
+        if let Some(parent) = lexical.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&lexical, "decoy").unwrap();
+        let mut global = GlobalFlags::test_apply();
+        global.cwd = Some(proj.to_string_lossy().into_owned());
+        let code = run(make_args(&rel), &global).unwrap();
+        assert_eq!(code, exit::SUCCESS, "resolved file must be deleted");
+        assert!(!inside.exists(), "resolved file must be removed");
+        assert_eq!(std::fs::read(&lexical).unwrap(), b"decoy");
     }
 
     #[test]

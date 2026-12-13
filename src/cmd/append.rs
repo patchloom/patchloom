@@ -93,7 +93,11 @@ pub(crate) fn run_content_inject(
     // Containment + absolute-path rewrite before existence checks (#1931).
     let file = global.rewrite_user_path_arg(&cwd, file)?;
     let file = file.as_str();
+    // Collapse `..` after a directory symlink before the exists check.
+    // The joined spelling is not the file Windows opens.
     let path = cwd.join(file);
+    let path = crate::containment::path_for_io_entry(&path)
+        .map_err(|err| anyhow::anyhow!("failed to resolve path {file}: {err}"))?;
     // Entry presence (not Path::exists follow): dangling symlink is present
     // like create/delete/rename (#2087 dual-path), not not_found.
     use crate::ops::file::{
@@ -182,6 +186,90 @@ mod tests {
 
         let content = fs::read_to_string(&file).unwrap();
         assert_eq!(content, "line one\nline two\n");
+    }
+
+    /// Append must update the file a directory symlink plus `..` resolves to.
+    #[test]
+    fn append_dotdot_through_dir_symlink_updates_resolved_file() {
+        let sandbox = TempDir::new().unwrap();
+        let mut proj = sandbox.path().to_path_buf();
+        for name in ["d1", "d2", "d3", "d4", "d5", "d6"] {
+            proj.push(name);
+        }
+        proj.push("proj");
+        let nested = proj.join("a").join("b").join("c").join("d").join("e");
+        fs::create_dir_all(&nested).unwrap();
+        let inside = proj.join("inside.txt");
+        fs::write(&inside, "payload\n").unwrap();
+        let link = proj.join("sub");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&nested, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&nested, &link).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+        if !linked {
+            return;
+        }
+        let mut rel = std::path::PathBuf::from("sub");
+        for _ in 0..5 {
+            rel.push("..");
+        }
+        rel.push("inside.txt");
+        let mut global = GlobalFlags::test_apply();
+        global.cwd = Some(proj.to_string_lossy().into_owned());
+        let args = AppendArgs {
+            file: rel.to_string_lossy().replace('\\', "/"),
+            content: Some("more\n".to_string()),
+            stdin: false,
+            write: Default::default(),
+        };
+        let code = run(args, &global).unwrap();
+        assert_eq!(code, exit::SUCCESS, "resolved file must be updated");
+        assert_eq!(fs::read_to_string(&inside).unwrap(), "payload\nmore\n");
+    }
+
+    #[test]
+    fn prepend_dotdot_through_dir_symlink_updates_resolved_file() {
+        let sandbox = TempDir::new().unwrap();
+        let mut proj = sandbox.path().to_path_buf();
+        for name in ["d1", "d2", "d3", "d4", "d5", "d6"] {
+            proj.push(name);
+        }
+        proj.push("proj");
+        let nested = proj.join("a").join("b").join("c").join("d").join("e");
+        fs::create_dir_all(&nested).unwrap();
+        let inside = proj.join("inside.txt");
+        fs::write(&inside, "payload\n").unwrap();
+        let link = proj.join("sub");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&nested, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&nested, &link).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+        if !linked {
+            return;
+        }
+        let mut rel = std::path::PathBuf::from("sub");
+        for _ in 0..5 {
+            rel.push("..");
+        }
+        rel.push("inside.txt");
+        let mut global = GlobalFlags::test_apply();
+        global.cwd = Some(proj.to_string_lossy().into_owned());
+        let code = crate::cmd::prepend::run(
+            crate::cmd::prepend::PrependArgs {
+                file: rel.to_string_lossy().replace('\\', "/"),
+                content: Some("more\n".to_string()),
+                stdin: false,
+                write: Default::default(),
+            },
+            &global,
+        )
+        .unwrap();
+        assert_eq!(code, exit::SUCCESS, "resolved file must be updated");
+        assert_eq!(fs::read_to_string(&inside).unwrap(), "more\npayload\n");
     }
 
     #[test]

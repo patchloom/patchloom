@@ -60,7 +60,11 @@ pub fn run(mut args: CreateArgs, global: &GlobalFlags) -> anyhow::Result<u8> {
 
     let cwd = global.resolve_cwd()?;
     args.file = global.rewrite_user_path_arg(&cwd, &args.file)?;
+    // Collapse `..` after a directory symlink before the exists check.
+    // A lexical decoy must not count as this file.
     let path = cwd.join(&args.file);
+    let path = crate::containment::path_for_io_entry(&path)
+        .map_err(|err| anyhow::anyhow!("failed to resolve path {}: {err}", args.file))?;
     // path_entry_exists / classify: dangling symlinks are present directory
     // entries (Path::exists follows and returns false). Match delete/rename
     // honesty so preview and apply agree on already_exists (#fixloop).
@@ -165,6 +169,66 @@ mod tests {
 
         let content = fs::read_to_string(&file).unwrap();
         assert_eq!(content, "hello world\n");
+    }
+
+    /// A lexical decoy must not make create refuse the resolved path.
+    #[test]
+    fn create_dotdot_through_dir_symlink_writes_resolved_file() {
+        let sandbox = TempDir::new().unwrap();
+        let mut proj = sandbox.path().to_path_buf();
+        for name in ["d1", "d2", "d3", "d4", "d5", "d6"] {
+            proj.push(name);
+        }
+        proj.push("proj");
+        let nested = proj.join("a").join("b").join("c").join("d").join("e");
+        fs::create_dir_all(&nested).unwrap();
+        let link = proj.join("sub");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&nested, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&nested, &link).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+        if !linked {
+            return;
+        }
+        let mut rel = std::path::PathBuf::from("sub");
+        for _ in 0..5 {
+            rel.push("..");
+        }
+        rel.push("fresh.txt");
+        let lexical = {
+            let mut out = std::path::PathBuf::new();
+            for component in proj.join(&rel).components() {
+                match component {
+                    std::path::Component::ParentDir => {
+                        out.pop();
+                    }
+                    std::path::Component::CurDir => {}
+                    other => out.push(other),
+                }
+            }
+            out
+        };
+        assert!(lexical.starts_with(sandbox.path()) && !lexical.starts_with(&proj));
+        if let Some(parent) = lexical.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&lexical, "decoy").unwrap();
+        let inside = proj.join("fresh.txt");
+        let mut global = GlobalFlags::test_apply();
+        global.cwd = Some(proj.to_string_lossy().into_owned());
+        let args = CreateArgs {
+            file: rel.to_string_lossy().replace('\\', "/"),
+            content: Some("fresh\n".to_string()),
+            stdin: false,
+            force: false,
+            write: Default::default(),
+        };
+        let code = run(args, &global).unwrap();
+        assert_eq!(code, exit::SUCCESS, "resolved file must be created");
+        assert_eq!(fs::read_to_string(&inside).unwrap(), "fresh\n");
+        assert_eq!(fs::read(&lexical).unwrap(), b"decoy");
     }
 
     #[test]

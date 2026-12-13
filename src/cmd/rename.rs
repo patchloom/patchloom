@@ -51,8 +51,14 @@ pub fn run(mut args: RenameArgs, global: &GlobalFlags) -> anyhow::Result<u8> {
     // I/O never sees Windows \\?\ UNC forms (#1931 / platform path suite).
     args.from = global.rewrite_user_path_arg_entry(&cwd, &args.from)?;
     args.to = global.rewrite_user_path_arg_entry(&cwd, &args.to)?;
+    // Collapse `..` after a directory symlink before classify and fs::rename.
+    // The joined spelling is not the directory Windows opens.
     let src = cwd.join(&args.from);
     let dst = cwd.join(&args.to);
+    let src = crate::containment::path_for_io_entry(&src)
+        .map_err(|err| anyhow::anyhow!("failed to resolve path {}: {err}", args.from))?;
+    let dst = crate::containment::path_for_io_entry(&dst)
+        .map_err(|err| anyhow::anyhow!("failed to resolve path {}: {err}", args.to))?;
 
     // Pre-validation: one classify per path (dangling ok; no FIFO open) (#2087 / #2091).
     use crate::ops::file::{PathEntryKind, classify_path_entry};
@@ -952,6 +958,81 @@ mod tests {
         assert_eq!(code, exit::SUCCESS);
         assert!(!src.exists());
         assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "hi\n");
+    }
+
+    /// Directory rename must move the directory the guard would resolve,
+    /// not the lexical `..` path Windows opens.
+    #[test]
+    fn rename_directory_dotdot_through_dir_symlink_moves_resolved_dir() {
+        let sandbox = TempDir::new().unwrap();
+        let mut proj = sandbox.path().to_path_buf();
+        for name in ["d1", "d2", "d3", "d4", "d5", "d6"] {
+            proj.push(name);
+        }
+        proj.push("proj");
+        let nested = proj.join("a").join("b").join("c").join("d").join("e");
+        fs::create_dir_all(&nested).unwrap();
+        let inside = proj.join("KeepDir");
+        fs::create_dir(&inside).unwrap();
+        fs::write(inside.join("f.txt"), "keep\n").unwrap();
+        let link = proj.join("sub");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&nested, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&nested, &link).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+        if !linked {
+            return;
+        }
+        let mut rel = std::path::PathBuf::from("sub");
+        for _ in 0..5 {
+            rel.push("..");
+        }
+        rel.push("KeepDir");
+        let lexical = {
+            let mut out = std::path::PathBuf::new();
+            for component in proj.join(&rel).components() {
+                match component {
+                    std::path::Component::ParentDir => {
+                        out.pop();
+                    }
+                    std::path::Component::CurDir => {}
+                    other => out.push(other),
+                }
+            }
+            out
+        };
+        assert!(
+            lexical.starts_with(sandbox.path()) && !lexical.starts_with(&proj),
+            "fixture must leave the project and stay in the sandbox: {}",
+            lexical.display()
+        );
+        if let Some(parent) = lexical.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::create_dir(&lexical).unwrap();
+        fs::write(lexical.join("f.txt"), "decoy\n").unwrap();
+
+        let mut global = GlobalFlags::test_with_cwd(&proj);
+        global.apply = true;
+        let args = RenameArgs {
+            from: rel.to_string_lossy().replace('\\', "/"),
+            to: "MovedDir".to_string(),
+            force: false,
+            write: Default::default(),
+        };
+        let code = run(args, &global).unwrap();
+        assert_eq!(code, exit::SUCCESS, "resolved directory must be renamed");
+        assert!(!inside.exists(), "resolved directory must be moved");
+        assert_eq!(
+            fs::read_to_string(proj.join("MovedDir").join("f.txt")).unwrap(),
+            "keep\n"
+        );
+        assert_eq!(
+            fs::read_to_string(lexical.join("f.txt")).unwrap(),
+            "decoy\n"
+        );
     }
 
     #[test]
