@@ -75,11 +75,9 @@ fn file_write(
             // Match engine path: refuse existing without force in all modes
             // (Preview/Check/Apply). Preview must not soft-succeed (#MPI dual-path).
             if !force && path_entry_exists(path) {
+                let shown = path.display().to_string();
                 return Err(anyhow::Error::new(crate::exit::AlreadyExistsError {
-                    msg: format!(
-                        "file already exists: {} (use force to overwrite)",
-                        path.display()
-                    ),
+                    msg: crate::ops::file::already_exists_overwrite_message(&shown, path, false),
                 }));
             }
             crate::ops::file::refuse_symlink_destination(path, path_str)
@@ -692,7 +690,7 @@ fn file_write_bytes(
             .map_err(anyhow::Error::new)?;
         if !force && path_entry_exists(abs) {
             return Err(anyhow::Error::new(crate::exit::AlreadyExistsError {
-                msg: format!("file already exists: {display} (use force to overwrite)"),
+                msg: crate::ops::file::already_exists_overwrite_message(&display, abs, false),
             }));
         }
         if force {

@@ -12,6 +12,9 @@ pub(crate) fn execute_file_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::R
     match op {
         Operation::FileAppend { path, content } => {
             let file_path = tx.cwd.join(path);
+            // Collapse `..` after directory symlinks before exists checks.
+            // The joined spelling is not a safe open path on Windows.
+            let file_path = crate::containment::path_for_io_entry(&file_path)?;
             use crate::ops::file::{is_followed_content_file, path_entry_exists};
             if tx.deletions.contains(&file_path) {
                 return Err(std::io::Error::new(
@@ -47,6 +50,9 @@ pub(crate) fn execute_file_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::R
 
         Operation::FilePrepend { path, content } => {
             let file_path = tx.cwd.join(path);
+            // Same resolved entry as append. The joined spelling is not a
+            // safe open path on Windows.
+            let file_path = crate::containment::path_for_io_entry(&file_path)?;
             use crate::ops::file::{is_followed_content_file, path_entry_exists};
             if tx.deletions.contains(&file_path) {
                 return Err(std::io::Error::new(
@@ -88,6 +94,9 @@ pub(crate) fn execute_file_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::R
             crate::ops::file::ensure_not_windows_illegal_dest(std::path::Path::new(path), path)?;
             crate::ops::file::reject_whitespace_only_payload(content, "create")?;
             let file_path = tx.cwd.join(path);
+            // Collapse `..` after directory symlinks before exists checks.
+            // A lexical decoy must not count as this file.
+            let file_path = crate::containment::path_for_io_entry(&file_path)?;
             // Dangling symlinks are present entries (Path::exists is false).
             // Use classify/path_entry_exists so create matches delete/rename
             // and preview/apply already_exists stay dual-path honest.
@@ -126,7 +135,9 @@ pub(crate) fn execute_file_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::R
                     || (!tx.deletions.contains(&file_path) && path_entry_exists(&file_path))
                 {
                     return Err(crate::exit::AlreadyExistsError {
-                        msg: format!("file already exists: {path} (use force to overwrite)"),
+                        msg: crate::ops::file::already_exists_overwrite_message(
+                            path, &file_path, false,
+                        ),
                     }
                     .into());
                 }

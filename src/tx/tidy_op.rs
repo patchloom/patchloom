@@ -19,6 +19,9 @@ pub(crate) fn execute_tidy_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::R
             lines,
         } => {
             let file_path = tx.cwd.join(path);
+            // Collapse `..` after a directory symlink before the read.
+            let file_path = crate::containment::path_for_io_entry(&file_path)
+                .map_err(|err| anyhow::anyhow!("failed to resolve path {path}: {err}"))?;
             // #2534: a directory expands with the same walker as CLI tidy fix,
             // including dotfiles. .git stays skipped inside the walker (#2639).
             // Do not treat path globs as dest-glob; only a real directory.

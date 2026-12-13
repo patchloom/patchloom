@@ -13,7 +13,7 @@ EXAMPLES:
   patchloom doc set config.yaml database.port 5433 --apply
   patchloom doc set d.json a 2 --if-exists --apply
   patchloom doc keys config.toml
-  patchloom doc merge config.json '{\"debug\": true}' --apply")]
+  patchloom doc merge config.json --value '{\"debug\": true}' --apply")]
 pub struct DocArgs {
     #[command(subcommand)]
     pub action: DocAction,
@@ -236,16 +236,26 @@ impl DocAction {
 
     /// Resolve all file paths against `cwd` so the command does not depend
     /// on the process-global current directory.
-    fn resolve_files(&mut self, cwd: &std::path::Path) {
+    ///
+    /// Spellings with `..` are opened at the resolved entry. A directory
+    /// symlink is followed before `..` is collapsed, and the final name
+    /// is not followed.
+    fn resolve_files(&mut self, cwd: &std::path::Path) -> anyhow::Result<()> {
+        fn resolve_one(cwd: &std::path::Path, file: &str) -> anyhow::Result<String> {
+            let joined = cwd.join(file);
+            let resolved = crate::containment::path_for_io_entry(&joined)
+                .map_err(|err| anyhow::anyhow!("failed to resolve path {file}: {err}"))?;
+            Ok(resolved.to_string_lossy().into_owned())
+        }
         macro_rules! resolve_single {
             ($($Variant:ident),+ $(,)?) => {
                 match self {
                     $(DocAction::$Variant { file, .. } => {
-                        *file = cwd.join(&*file).to_string_lossy().into_owned();
+                        *file = resolve_one(cwd, file)?;
                     })+
                     DocAction::Diff { file_a, file_b } => {
-                        *file_a = cwd.join(&*file_a).to_string_lossy().into_owned();
-                        *file_b = cwd.join(&*file_b).to_string_lossy().into_owned();
+                        *file_a = resolve_one(cwd, file_a)?;
+                        *file_b = resolve_one(cwd, file_b)?;
                     }
                 }
             };
@@ -267,6 +277,7 @@ impl DocAction {
             Ensure,
             Flatten
         );
+        Ok(())
     }
 }
 
@@ -1081,7 +1092,7 @@ pub fn run(mut args: DocArgs, global: &GlobalFlags) -> anyhow::Result<u8> {
             }
         }
     }
-    args.action.resolve_files(&cwd);
+    args.action.resolve_files(&cwd)?;
 
     let output_mode = if global.json {
         OutputMode::Json

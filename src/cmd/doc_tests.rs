@@ -22,6 +22,62 @@ fn run_doc(action: DocAction, global: &GlobalFlags) -> anyhow::Result<u8> {
     )
 }
 
+#[test]
+fn doc_merge_help_example_parses() {
+    use clap::{CommandFactory, Parser};
+
+    let help = crate::cli::Cli::command()
+        .find_subcommand_mut("doc")
+        .expect("doc subcommand")
+        .render_help()
+        .to_string();
+    assert!(
+        help.contains("doc merge config.json --value"),
+        "merge help must pass the overlay with --value, got:\n{help}"
+    );
+
+    let cli = crate::cli::Cli::try_parse_from([
+        "patchloom",
+        "doc",
+        "merge",
+        "config.json",
+        "--value",
+        r#"{"debug": true}"#,
+        "--apply",
+    ])
+    .expect("merge --value example");
+    match cli.command {
+        crate::cmd::Command::Doc(args) => match args.action {
+            DocAction::Merge {
+                file,
+                value,
+                stdin,
+                selector,
+            } => {
+                assert_eq!(file, "config.json");
+                assert_eq!(value.as_deref(), Some(r#"{"debug": true}"#));
+                assert!(!stdin);
+                assert!(selector.is_none());
+            }
+            other => panic!("expected Merge, got {other:?}"),
+        },
+        other => panic!("expected Doc, got {other:?}"),
+    }
+
+    let positional = crate::cli::Cli::try_parse_from([
+        "patchloom",
+        "doc",
+        "merge",
+        "config.json",
+        r#"{"debug": true}"#,
+        "--apply",
+    ]);
+    assert!(
+        positional.is_err(),
+        "a positional overlay is not a merge argument"
+    );
+}
+
 mod basic {
     use super::*;
 
@@ -322,6 +378,76 @@ mod basic {
         let val: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(val["age"], serde_json::json!(42));
+    }
+
+    #[test]
+    fn set_dotdot_through_dir_symlink_updates_resolved_file() {
+        let sandbox = TempDir::new().unwrap();
+        let mut proj = sandbox.path().to_path_buf();
+        for name in ["d1", "d2", "d3", "d4", "d5", "d6"] {
+            proj.push(name);
+        }
+        proj.push("proj");
+        let nested = proj.join("a").join("b").join("c").join("d").join("e");
+        fs::create_dir_all(&nested).unwrap();
+        let link = proj.join("sub");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&nested, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&nested, &link).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+        if !linked {
+            return;
+        }
+        let mut rel = std::path::PathBuf::from("sub");
+        for _ in 0..5 {
+            rel.push("..");
+        }
+        rel.push("inside.json");
+        let lexical = {
+            let mut out = std::path::PathBuf::new();
+            for component in proj.join(&rel).components() {
+                match component {
+                    std::path::Component::ParentDir => {
+                        out.pop();
+                    }
+                    std::path::Component::CurDir => {}
+                    other => out.push(other),
+                }
+            }
+            out
+        };
+        assert!(lexical.starts_with(sandbox.path()) && !lexical.starts_with(&proj));
+        if let Some(parent) = lexical.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&lexical, r#"{"decoy":true}"#).unwrap();
+        let inside = proj.join("inside.json");
+        fs::write(&inside, "{\"keep\":1}\n").unwrap();
+        let mut get = DocAction::Get {
+            file: rel.to_string_lossy().replace('\\', "/"),
+            selector: "keep".into(),
+        };
+        get.resolve_files(&proj).unwrap();
+        let (output, code) = execute_with_mode(&get, OutputMode::Text).unwrap();
+        assert_eq!(code, exit::SUCCESS);
+        assert_eq!(output.trim(), "1");
+        let action = DocAction::Set {
+            file: rel.to_string_lossy().replace('\\', "/"),
+            selector: "n".into(),
+            value: Some("2".into()),
+            if_exists: false,
+        };
+        let mut global = GlobalFlags::test_with_cwd(&proj);
+        global.apply = true;
+        let code = run_doc(action, &global).unwrap();
+        assert_eq!(code, exit::SUCCESS, "resolved document must be updated");
+        let val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&inside).unwrap()).unwrap();
+        assert_eq!(val["keep"], serde_json::json!(1));
+        assert_eq!(val["n"], serde_json::json!(2));
+        assert_eq!(fs::read(&lexical).unwrap(), br#"{"decoy":true}"#);
     }
 
     #[test]

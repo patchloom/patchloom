@@ -186,8 +186,8 @@ These flags affect how Patchloom reports results or chooses which files to touch
 
 - **What it does:** Reads the target file list from a file, or from stdin when passed `-`. A relative list path is resolved under `--cwd` when that flag is set (absolute list paths are unchanged). Paths **inside** the list are still resolved against `--cwd` / the process cwd as usual, and under `--contain` each listed path must stay in the workspace.
 - **Exact paths only:** Each line is one file path. Directory entries are skipped (not walked). Blank lines are ignored. Lines whose first non-whitespace character is `#` are comments and are ignored (#1811; gitignore-style). Paths that literally start with `#` are not supported.
-- **No walk fallback:** An empty list (or only blanks) searches/replaces **zero** files. Patchloom does **not** fall back to walking `.`. Search/replace "no matches" messages name `--files-from …` rather than bare `.`.
-- **Failure behavior:** A missing list file is `not_found`. Invalid UTF-8 (including a UTF-16 BOM) and a UTF-16 list without a BOM (NUL bytes that are still valid UTF-8) are `invalid_input`, not `not_found` of the listed names. On Windows, a drive-relative (`C:ok.txt`), root-relative (`\ok.txt`), trailing-dot, or ADS (`ok.txt:Zone.Identifier`) line is `invalid_input` of that dest (same peel as `create`); the list file is not named as missing. When every listed dest is a missing relative path (`nope.txt`), search/replace still report all-missing `not_found` of the `--files-from` list scope, not of each dest.
+- **No walk fallback:** An empty list (or only blanks) is `invalid_input` (exit 1). Patchloom does **not** report a successful empty inventory and does **not** walk `.`. A non-empty list that matches nothing still names `--files-from` in the no-matches message rather than bare `.`.
+- **Failure behavior:** An empty list is `invalid_input`. A missing list file is `not_found`. Invalid UTF-8 (including a UTF-16 BOM) and a UTF-16 list without a BOM (NUL bytes that are still valid UTF-8) are `invalid_input`, not `not_found` of the listed names. On Windows, a drive-relative (`C:ok.txt`), root-relative (`\ok.txt`), trailing-dot, or ADS (`ok.txt:Zone.Identifier`) line is `invalid_input` of that dest (same peel as `create`); the list file is not named as missing. When every listed dest is a missing relative path (`nope.txt`), search/replace still report all-missing `not_found` of the `--files-from` list scope, not of each dest.
 - **Use when:** Another tool already selected the exact paths and Patchloom should operate only on that set.
 - **Prefer instead:** Use `--glob` for pattern based scoping, or direct path arguments when the target set is already small and obvious.
 
@@ -319,7 +319,7 @@ These are the main entry points. If you are deciding between commands, start her
 
 - **What it does:** Creates a file from literal content or stdin. Exactly one of `--content` or `--stdin` is required. Passing both is rejected with `--content and --stdin cannot be combined`, and passing neither is rejected with `either --content or --stdin must be provided`. Directory targets are rejected in all modes. When combined with `--confirm` and `--json` or `--jsonl`, the structured output includes `applied: true|false` so callers can tell whether the prompt was accepted.
 - **Use when:** Generating a new tracked file is the whole task, or one step in a larger transaction. For AI agents creating a single file, native file creation tools are typically faster; use `file.create` inside `tx` plans when bundling with other edits.
-- **Failure behavior:** Existing file without `--force` exits `1` with `error_kind: "already_exists"`; bad flags/non-file targets use `invalid_input`. On Windows, a trailing `\` or `/` on the dest is the same dest without those slashes (`keep.txt\\` is `keep.txt`), so an existing file is `already_exists` and is not unlinked. Pre-write failures under `--json`/`--jsonl` set `applied: false`.
+- **Failure behavior:** Existing file without `--force` exits `1` with `error_kind: "already_exists"`. A symlink destination is not overwritten, and the message does not say to pass `--force`. Bad flags and non-file targets use `invalid_input`. On Windows, a trailing `\` or `/` on the dest is the same dest without those slashes (`keep.txt\\` is `keep.txt`), so an existing file is `already_exists` and is not unlinked. Pre-write failures under `--json`/`--jsonl` set `applied: false`.
 - **Prefer instead:** Use `doc`, `md`, or `replace` when the file already exists and only needs edits.
 - **Related:** `delete`, `tx file.create`
 
@@ -335,9 +335,9 @@ These are the main entry points. If you are deciding between commands, start her
 <!-- ref:command:rename -->
 ## `rename`
 
-- **What it does:** Moves (renames) a file, real directory, symlink, FIFO, socket, or device node from one path to another. Files and real directories can be renamed. Destination exists without `--force` is `already_exists`. Symlinks (including dangling and symlink-to-dir) are moved as directory entries without following the target, so write policies never rewrite the link target. When combined with `--confirm` and `--json` or `--jsonl`, the structured output includes `applied: true|false` so callers can tell whether the prompt was accepted.
+- **What it does:** Moves (renames) a file, real directory, symlink, FIFO, socket, or device node from one path to another. Files and real directories can be renamed. An existing file destination without `--force` is `already_exists`. A directory rename does not overwrite, and renaming a file onto a directory is `invalid_input`. Symlinks (including dangling and symlink-to-dir) are moved as directory entries without following the target, so write policies never rewrite the link target. When combined with `--confirm` and `--json` or `--jsonl`, the structured output includes `applied: true|false` so callers can tell whether the prompt was accepted.
 - **Use when:** A file or directory needs to be relocated and no other atomic edits are needed. Use `file.rename` inside `tx` plans when bundling with other edits.
-- **Failure behavior:** Missing source exits `1` with `error_kind: "not_found"`; destination exists without `--force` uses `already_exists`. Pre-write failures under `--json`/`--jsonl` set `applied: false`.
+- **Failure behavior:** Missing source exits `1` with `error_kind: "not_found"`. An existing file destination without `--force` uses `already_exists`. Directory rename does not overwrite. A directory destination for a file rename is `invalid_input`. Pre-write failures under `--json`/`--jsonl` set `applied: false`.
 - **Prefer instead:** Use `tx file.rename` when the rename must be bundled atomically with other changes.
 - **Related:** `create`, `delete`, `tx file.rename`
 
@@ -371,7 +371,7 @@ These are the main entry points. If you are deciding between commands, start her
 
 - **What it does:** Lists files under one or more roots using the same ignore, `--exclude`, and `--glob` rules as `search`. Caps results (`--max-results`, default 500) and reports `truncated` / `total_matched` when capped. `--max-depth` prunes the walk at each root. `--include-hidden` includes dotfiles (still never walks `.git` / `.patchloom`). `--json` / `--jsonl` emit the same report shape as MCP `list_files`.
 - **Use when:** An agent needs a bounded directory inventory without a second filesystem MCP, or a human wants the same ignore-aware listing as MCP `list_files`.
-- **Failure behavior:** A missing explicit root exits `1` with `error_kind: "not_found"`. Empty or whitespace-only paths and `--max-depth 0` exit `1` with `error_kind: "invalid_input"`.
+- **Failure behavior:** When every explicit root is missing, exit `1` with `error_kind: "not_found"`. Empty or whitespace-only paths, `--max-depth 0`, and an empty `--files-from` list exit `1` with `error_kind: "invalid_input"`. An empty list is not an empty directory.
 - **Related:** `search`, `status`
 
 <!-- ref:command:read -->
@@ -1045,7 +1045,7 @@ Use these when the change already exists as a unified diff.
 
 - **What it does:** Three-way merges a unified diff. Conflicts emit `<<<<<<< patchloom (ours)` / `=======` / `>>>>>>> patch (theirs)` markers.
 - **Use when:** Patch context is stale but you still want partial replay instead of regenerating the diff.
-- **Flags:** `--check` reports `clean`/`merged`/`conflict` per file. Conflicts block `--apply` unless `--allow-conflicts`. Exit **8** (`CONFLICTS`) when conflicts remain.
+- **Flags:** `--check` reports `clean`/`merged`/`conflict` per file. A 100% copy or an empty new file is exit 2 even when the bytes match the loaded text. Conflicts block `--apply` unless `--allow-conflicts`. Exit **8** (`CONFLICTS`) when conflicts remain.
 
 ## `tidy` actions
 

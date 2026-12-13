@@ -20,6 +20,10 @@ pub(super) fn setup_single_file(
     let cwd = global.resolve_cwd()?;
     global.check_paths_contained(&cwd, [path_arg])?;
     let target = cwd.join(path_arg);
+    // Collapse `..` after a directory symlink before the read. The joined
+    // spelling is not the file Windows opens.
+    let target = crate::containment::path_for_io_entry(&target)
+        .map_err(|err| anyhow::anyhow!("failed to resolve path {path_arg}: {err}"))?;
     // Strict sole-path text load (#1894): binary / invalid UTF-8 → Binary / InvalidEncoding.
     let source = crate::files::load_text_strict(&target, path_arg)?;
     let lang = match lang_arg {

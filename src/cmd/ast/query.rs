@@ -38,6 +38,10 @@ pub(super) fn run_list(args: ListArgs, global: &GlobalFlags) -> anyhow::Result<u
     // before reading source outside the workspace (MPI 2026-07-07).
     global.check_paths_contained(&cwd, [args.path.as_str()])?;
     let target = cwd.join(&args.path);
+    // Collapse `..` after a directory symlink before the read. The joined
+    // spelling is not the file Windows opens.
+    let target = crate::containment::path_for_io_entry(&target)
+        .map_err(|err| anyhow::anyhow!("failed to resolve path {}: {err}", args.path))?;
 
     let kind_filter = parse_kind_filter(&args.kind)?;
     let lang_hint = args.lang.as_deref().map(parse_lang_hint).transpose()?;
@@ -731,6 +735,10 @@ pub(super) fn run_deps(args: DepsArgs, global: &GlobalFlags) -> anyhow::Result<u
     let cwd = global.resolve_cwd()?;
     global.check_paths_contained(&cwd, [args.path.as_str()])?;
     let target = cwd.join(&args.path);
+    // Collapse `..` after a directory symlink before the read. The joined
+    // spelling is not the file Windows opens.
+    let target = crate::containment::path_for_io_entry(&target)
+        .map_err(|err| anyhow::anyhow!("failed to resolve path {}: {err}", args.path))?;
     let lang_hint = args.lang.as_deref().map(parse_lang_hint).transpose()?;
     crate::verbose!("ast deps: target={}, reverse={}", args.path, args.reverse);
 
@@ -1089,10 +1097,40 @@ pub struct DiffArgs {
     pub lang: Option<String>,
 }
 
+/// Path of `target` relative to `cwd`, after both are canonicalized.
+fn repo_relative_path(cwd: &std::path::Path, target: &std::path::Path) -> Option<String> {
+    fn rel_string(rel: &std::path::Path) -> Option<String> {
+        if rel.as_os_str().is_empty() {
+            return None;
+        }
+        Some(rel.to_string_lossy().replace('\\', "/"))
+    }
+    if let Ok(rel) = target.strip_prefix(cwd)
+        && let Some(text) = rel_string(rel)
+    {
+        return Some(text);
+    }
+    let cwd_real = crate::containment::safe_canonicalize(cwd).ok()?;
+    let target_real = crate::containment::safe_canonicalize(target).ok()?;
+    rel_string(target_real.strip_prefix(&cwd_real).ok()?)
+}
+
 pub(super) fn run_diff(args: DiffArgs, global: &GlobalFlags) -> anyhow::Result<u8> {
     let cwd = global.resolve_cwd()?;
     global.check_paths_contained(&cwd, [args.path.as_str()])?;
     let target = cwd.join(&args.path);
+    // Collapse `..` after a directory symlink before git lookup and the
+    // worktree read. Git stores the resolved name, not the spelling.
+    let target = crate::containment::path_for_io_entry(&target)
+        .map_err(|err| anyhow::anyhow!("failed to resolve path {}: {err}", args.path))?;
+    // The resolved path may be canonical (/private/var, a simplified
+    // Windows path) while cwd is the temp path the process was given.
+    let git_path = repo_relative_path(&cwd, &target).ok_or_else(|| {
+        anyhow::anyhow!(
+            "failed to resolve path {}: outside the working directory",
+            args.path
+        )
+    })?;
     let lang = resolve_lang(
         args.lang.as_deref().map(parse_lang_hint).transpose()?,
         &target,
@@ -1104,11 +1142,11 @@ pub(super) fn run_diff(args: DiffArgs, global: &GlobalFlags) -> anyhow::Result<u
     );
 
     // Get old version from git
-    let old_source = get_git_file_content(&cwd, &args.path, &args.from)?;
+    let old_source = get_git_file_content(&cwd, &git_path, &args.from)?;
 
     // Get new version
     let new_source = if let Some(ref to_ref) = args.to {
-        get_git_file_content(&cwd, &args.path, to_ref)?
+        get_git_file_content(&cwd, &git_path, to_ref)?
     } else {
         // Strict sole-path working tree (#1894).
         crate::files::load_text_strict(&target, &args.path)?
@@ -1152,6 +1190,267 @@ mod tests {
     use crate::cli::global::GlobalFlags;
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn read_dotdot_through_dir_symlink_reads_resolved_file() {
+        let sandbox = TempDir::new().unwrap();
+        let mut proj = sandbox.path().to_path_buf();
+        for name in ["d1", "d2", "d3", "d4", "d5", "d6"] {
+            proj.push(name);
+        }
+        proj.push("proj");
+        let nested = proj.join("a").join("b").join("c").join("d").join("e");
+        fs::create_dir_all(&nested).unwrap();
+        let link = proj.join("sub");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&nested, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&nested, &link).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+        if !linked {
+            return;
+        }
+        let mut rel = std::path::PathBuf::from("sub");
+        for _ in 0..5 {
+            rel.push("..");
+        }
+        rel.push("inside.rs");
+        let lexical = {
+            let mut out = std::path::PathBuf::new();
+            for component in proj.join(&rel).components() {
+                match component {
+                    std::path::Component::ParentDir => {
+                        out.pop();
+                    }
+                    std::path::Component::CurDir => {}
+                    other => out.push(other),
+                }
+            }
+            out
+        };
+        assert!(lexical.starts_with(sandbox.path()) && !lexical.starts_with(&proj));
+        assert!(!lexical.exists());
+        fs::write(proj.join("inside.rs"), "fn marker() {}\n").unwrap();
+        let mut global = GlobalFlags::test_with_cwd(&proj);
+        global.quiet = true;
+        let code = run_read(
+            ReadArgs {
+                path: rel.to_string_lossy().replace('\\', "/"),
+                symbol: "marker".into(),
+                context: 0,
+                lang: Some("rust".into()),
+            },
+            &global,
+        )
+        .unwrap();
+        assert_eq!(code, exit::SUCCESS, "ast read must open the resolved file");
+    }
+
+    #[test]
+    fn list_dotdot_through_dir_symlink_reads_resolved_file() {
+        let sandbox = TempDir::new().unwrap();
+        let mut proj = sandbox.path().to_path_buf();
+        for name in ["d1", "d2", "d3", "d4", "d5", "d6"] {
+            proj.push(name);
+        }
+        proj.push("proj");
+        let nested = proj.join("a").join("b").join("c").join("d").join("e");
+        fs::create_dir_all(&nested).unwrap();
+        let link = proj.join("sub");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&nested, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&nested, &link).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+        if !linked {
+            return;
+        }
+        let mut rel = std::path::PathBuf::from("sub");
+        for _ in 0..5 {
+            rel.push("..");
+        }
+        rel.push("inside.rs");
+        let lexical = {
+            let mut out = std::path::PathBuf::new();
+            for component in proj.join(&rel).components() {
+                match component {
+                    std::path::Component::ParentDir => {
+                        out.pop();
+                    }
+                    std::path::Component::CurDir => {}
+                    other => out.push(other),
+                }
+            }
+            out
+        };
+        assert!(lexical.starts_with(sandbox.path()) && !lexical.starts_with(&proj));
+        assert!(!lexical.exists());
+        fs::write(proj.join("inside.rs"), "fn marker() {}\n").unwrap();
+        let mut global = GlobalFlags::test_with_cwd(&proj);
+        global.quiet = true;
+        let code = run_list(
+            ListArgs {
+                path: rel.to_string_lossy().replace('\\', "/"),
+                kind: None,
+                compact: false,
+                lang: Some("rust".into()),
+            },
+            &global,
+        )
+        .unwrap();
+        assert_eq!(code, exit::SUCCESS, "ast list must open the resolved file");
+    }
+
+    #[test]
+    fn deps_dotdot_through_dir_symlink_reads_resolved_file() {
+        let sandbox = TempDir::new().unwrap();
+        let mut proj = sandbox.path().to_path_buf();
+        for name in ["d1", "d2", "d3", "d4", "d5", "d6"] {
+            proj.push(name);
+        }
+        proj.push("proj");
+        let nested = proj.join("a").join("b").join("c").join("d").join("e");
+        fs::create_dir_all(&nested).unwrap();
+        let link = proj.join("sub");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&nested, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&nested, &link).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+        if !linked {
+            return;
+        }
+        let mut rel = std::path::PathBuf::from("sub");
+        for _ in 0..5 {
+            rel.push("..");
+        }
+        rel.push("inside.rs");
+        let lexical = {
+            let mut out = std::path::PathBuf::new();
+            for component in proj.join(&rel).components() {
+                match component {
+                    std::path::Component::ParentDir => {
+                        out.pop();
+                    }
+                    std::path::Component::CurDir => {}
+                    other => out.push(other),
+                }
+            }
+            out
+        };
+        assert!(lexical.starts_with(sandbox.path()) && !lexical.starts_with(&proj));
+        assert!(!lexical.exists());
+        fs::write(proj.join("inside.rs"), "fn marker() {}\n").unwrap();
+        let mut global = GlobalFlags::test_with_cwd(&proj);
+        global.quiet = true;
+        let code = run_deps(
+            DepsArgs {
+                path: rel.to_string_lossy().replace('\\', "/"),
+                reverse: false,
+                lang: Some("rust".into()),
+            },
+            &global,
+        )
+        .unwrap();
+        assert_eq!(
+            code,
+            exit::NO_MATCHES,
+            "ast deps must open the resolved file and report no imports"
+        );
+    }
+
+    #[test]
+    fn diff_dotdot_through_dir_symlink_reads_resolved_file() {
+        let sandbox = TempDir::new().unwrap();
+        let mut proj = sandbox.path().to_path_buf();
+        for name in ["d1", "d2", "d3", "d4", "d5", "d6"] {
+            proj.push(name);
+        }
+        proj.push("proj");
+        let nested = proj.join("a").join("b").join("c").join("d").join("e");
+        fs::create_dir_all(&nested).unwrap();
+        let link = proj.join("sub");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&nested, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&nested, &link).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+        if !linked {
+            return;
+        }
+        let mut rel = std::path::PathBuf::from("sub");
+        for _ in 0..5 {
+            rel.push("..");
+        }
+        rel.push("inside.rs");
+        let lexical = {
+            let mut out = std::path::PathBuf::new();
+            for component in proj.join(&rel).components() {
+                match component {
+                    std::path::Component::ParentDir => {
+                        out.pop();
+                    }
+                    std::path::Component::CurDir => {}
+                    other => out.push(other),
+                }
+            }
+            out
+        };
+        assert!(lexical.starts_with(sandbox.path()) && !lexical.starts_with(&proj));
+        assert!(!lexical.exists());
+        fs::write(proj.join("inside.rs"), "fn marker() {}\n").unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&proj)
+                .env("GIT_AUTHOR_NAME", "CI")
+                .env("GIT_AUTHOR_EMAIL", "ci@example.com")
+                .env("GIT_COMMITTER_NAME", "CI")
+                .env("GIT_COMMITTER_EMAIL", "ci@example.com")
+                .output()
+                .expect("git command failed to spawn")
+        };
+        let init = git(&["init", "-q"]);
+        assert!(
+            init.status.success(),
+            "git init failed: {}",
+            String::from_utf8_lossy(&init.stderr)
+        );
+        let add = git(&["add", "-A"]);
+        assert!(
+            add.status.success(),
+            "git add failed: {}",
+            String::from_utf8_lossy(&add.stderr)
+        );
+        let commit = git(&["commit", "-q", "-m", "init"]);
+        assert!(
+            commit.status.success(),
+            "git commit failed: {}",
+            String::from_utf8_lossy(&commit.stderr)
+        );
+        let mut global = GlobalFlags::test_with_cwd(&proj);
+        global.quiet = true;
+        let spelling = rel.to_string_lossy().replace('\\', "/");
+        let result = run_diff(
+            DiffArgs {
+                path: spelling,
+                from: "HEAD".into(),
+                to: None,
+                lang: Some("rust".into()),
+            },
+            &global,
+        );
+        let code = result.expect("ast diff must open the resolved file");
+        assert_eq!(
+            code,
+            exit::NO_MATCHES,
+            "same bytes at HEAD and in the worktree must report no structural changes"
+        );
+    }
 
     fn assert_search_timeout(result: anyhow::Result<u8>) {
         match result {

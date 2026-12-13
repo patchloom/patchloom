@@ -758,6 +758,23 @@ fn is_cross_device_rename_error(e: &std::io::Error) -> bool {
     }
 }
 
+/// Message when create finds an existing entry and `force` is not set.
+///
+/// A symlink is not overwritten. The hint must not tell the caller to pass
+/// `force`, because that path refuses the link.
+pub fn already_exists_overwrite_message(display: &str, path: &Path, cli_flag: bool) -> String {
+    let symlink = std::fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false);
+    if symlink {
+        format!("file already exists: {display} (symlink destination is not overwritten)")
+    } else if cli_flag {
+        format!("file already exists: {display} (use --force to overwrite)")
+    } else {
+        format!("file already exists: {display} (use force to overwrite)")
+    }
+}
+
 /// Refuse a destination that is a symlink (do not follow).
 ///
 /// Force-create must not write through a live link and overwrite the

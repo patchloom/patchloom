@@ -257,6 +257,14 @@ pub(crate) fn collect_issues_with_list(
         files_from_preload,
         None,
     )?;
+    // Same entry resolve as tidy fix, so check does not report the lexical file.
+    let file_paths = file_paths
+        .iter()
+        .map(|path| {
+            crate::containment::path_for_io_entry(path)
+                .map_err(|err| anyhow::anyhow!("failed to resolve path {}: {err}", path.display()))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
     // Empty --files-from must not report ok:true / zero issues (#1796).
     crate::files::ensure_files_from_nonempty(global, &file_paths)?;
     let glob_roots = crate::collect_glob_roots_from_global(paths, global, Some(&cwd))?;

@@ -1908,6 +1908,38 @@ fn expected_sha256_delete_directory_is_invalid_input() {
 }
 
 #[test]
+fn file_create_symlink_exists_does_not_suggest_force() {
+    let dir = TempDir::new().unwrap();
+    let target = dir.path().join("target.txt");
+    let link = dir.path().join("link.txt");
+    std::fs::write(&target, "keep\n").unwrap();
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&target, &link).is_ok();
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_file(&target, &link).is_ok();
+    #[cfg(not(any(unix, windows)))]
+    let linked = false;
+    if !linked {
+        return;
+    }
+    let plan: crate::plan::Plan = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "operations": [{"op": "file.create", "path": "link.txt", "content": "new\n"}]
+    }))
+    .unwrap();
+    let report = crate::tx::execute_plan_direct(plan, dir.path(), None).unwrap();
+    assert_eq!(
+        report.error_kind.as_deref(),
+        Some("already_exists"),
+        "{report:?}"
+    );
+    let msg = report.error.as_deref().unwrap_or("");
+    assert!(msg.contains("not overwritten"), "{report:?}");
+    assert!(!msg.contains("force"), "{report:?}");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep\n");
+}
+
+#[test]
 fn expected_sha256_delete_regular_file_uses_file_bytes() {
     let dir = TempDir::new().unwrap();
     let body = "hello\n";

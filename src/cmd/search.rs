@@ -221,6 +221,15 @@ fn collect_matches_with_list(
         files_from_preload,
         None,
     )?;
+    // Collapse `..` after a directory symlink before the read. The joined
+    // spelling is not the file Windows opens.
+    let file_paths = file_paths
+        .iter()
+        .map(|path| {
+            crate::containment::path_for_io_entry(path)
+                .map_err(|err| anyhow::anyhow!("failed to resolve path {}: {err}", path.display()))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
     // Empty --files-from is invalid_input, not pattern no_matches (#1796).
     crate::files::ensure_files_from_nonempty(global, &file_paths)?;
     let glob_roots = crate::collect_glob_roots_from_global(&args.paths, global, Some(&cwd))?;
@@ -805,6 +814,67 @@ mod tests {
         let args = make_args("", vec![dir.path().to_string_lossy().into_owned()]);
         let code = run(args, &GlobalFlags::test_default()).unwrap();
         assert_eq!(code, exit::FAILURE);
+    }
+
+    #[test]
+    fn search_dotdot_through_dir_symlink_reads_resolved_file() {
+        let sandbox = tempfile::TempDir::new().unwrap();
+        let mut proj = sandbox.path().to_path_buf();
+        for name in ["d1", "d2", "d3", "d4", "d5", "d6"] {
+            proj.push(name);
+        }
+        proj.push("proj");
+        let nested = proj.join("a").join("b").join("c").join("d").join("e");
+        std::fs::create_dir_all(&nested).unwrap();
+        let link = proj.join("sub");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&nested, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&nested, &link).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+        if !linked {
+            return;
+        }
+        let mut rel = std::path::PathBuf::from("sub");
+        for _ in 0..5 {
+            rel.push("..");
+        }
+        rel.push("inside.txt");
+        let lexical = {
+            let mut out = std::path::PathBuf::new();
+            for component in proj.join(&rel).components() {
+                match component {
+                    std::path::Component::ParentDir => {
+                        out.pop();
+                    }
+                    std::path::Component::CurDir => {}
+                    other => out.push(other),
+                }
+            }
+            out
+        };
+        assert!(lexical.starts_with(sandbox.path()) && !lexical.starts_with(&proj));
+        if let Some(parent) = lexical.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&lexical, "decoy-token\n").unwrap();
+        std::fs::write(proj.join("inside.txt"), "inside-token\n").unwrap();
+        let spelling = rel.to_string_lossy().replace('\\', "/");
+        let mut global = GlobalFlags::test_with_cwd(&proj);
+        global.quiet = true;
+        let mut hit = make_args("inside-token", vec![spelling.clone()]);
+        hit.literal = true;
+        let code = run(hit, &global).unwrap();
+        assert_eq!(code, exit::SUCCESS, "search must see the resolved file");
+        let mut miss = make_args("decoy-token", vec![spelling]);
+        miss.literal = true;
+        let code = run(miss, &global).unwrap();
+        assert_eq!(
+            code,
+            exit::NO_MATCHES,
+            "search must not report the lexical decoy"
+        );
     }
 
     #[test]

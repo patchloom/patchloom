@@ -339,6 +339,16 @@ fn collect_replacements_with_list(
         files_from_preload,
         None,
     )?;
+    // Collapse `..` after a directory symlink before the read. The joined
+    // spelling is not the file Windows opens, and the later write follows
+    // that spelling onto the resolved file.
+    let file_paths = file_paths
+        .iter()
+        .map(|path| {
+            crate::containment::path_for_io_entry(path)
+                .map_err(|err| anyhow::anyhow!("failed to resolve path {}: {err}", path.display()))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
     // Empty --files-from is an input error, not a pattern miss (#1796).
     // Detected here (single read of stdin) before soft no_matches handling.
     crate::files::ensure_files_from_nonempty(global, &file_paths)?;

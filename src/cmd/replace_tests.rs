@@ -30,6 +30,64 @@ fn make_args(old: &str, new: &str, paths: Vec<String>) -> ReplaceArgs {
     }
 }
 
+#[test]
+fn replace_dotdot_through_dir_symlink_updates_resolved_file() {
+    let sandbox = TempDir::new().unwrap();
+    let mut proj = sandbox.path().to_path_buf();
+    for name in ["d1", "d2", "d3", "d4", "d5", "d6"] {
+        proj.push(name);
+    }
+    proj.push("proj");
+    let nested = proj.join("a").join("b").join("c").join("d").join("e");
+    fs::create_dir_all(&nested).unwrap();
+    let link = proj.join("sub");
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&nested, &link).is_ok();
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_dir(&nested, &link).is_ok();
+    #[cfg(not(any(unix, windows)))]
+    let linked = false;
+    if !linked {
+        return;
+    }
+    let mut rel = std::path::PathBuf::from("sub");
+    for _ in 0..5 {
+        rel.push("..");
+    }
+    rel.push("inside.txt");
+    let lexical = {
+        let mut out = std::path::PathBuf::new();
+        for component in proj.join(&rel).components() {
+            match component {
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                std::path::Component::CurDir => {}
+                other => out.push(other),
+            }
+        }
+        out
+    };
+    assert!(lexical.starts_with(sandbox.path()) && !lexical.starts_with(&proj));
+    if let Some(parent) = lexical.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(&lexical, "keep decoy\n").unwrap();
+    let inside = proj.join("inside.txt");
+    fs::write(&inside, "keep inside\n").unwrap();
+    let args = make_args(
+        "keep",
+        "kept",
+        vec![rel.to_string_lossy().replace('\\', "/")],
+    );
+    let mut global = GlobalFlags::test_with_cwd(&proj);
+    global.apply = true;
+    let code = run(args, &global).unwrap();
+    assert_eq!(code, exit::SUCCESS);
+    assert_eq!(fs::read_to_string(&inside).unwrap(), "kept inside\n");
+    assert_eq!(fs::read_to_string(&lexical).unwrap(), "keep decoy\n");
+}
+
 mod basic {
     use super::*;
 

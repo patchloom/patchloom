@@ -1030,19 +1030,19 @@ pub fn run(args: PatchArgs, global: &GlobalFlags) -> anyhow::Result<u8> {
                         all_ok = false;
                     }
                     // Clean means apply without fuzz, not "no content change".
-                    // Pure rename: content may equal original but path still moves.
+                    // Copy, empty create, rename, and delete still write when
+                    // the bytes match the loaded text.
                     let is_path_rename =
                         pf.rename_from.as_ref().is_some_and(|from| from != &pf.path);
-                    if applied.content != original || is_path_rename || pf.is_deletion {
+                    let path_write = is_path_rename
+                        || pf.copy_from.is_some()
+                        || pf.is_creation
+                        || pf.is_deletion;
+                    if applied.content != original || path_write {
                         any_would_change = true;
                     }
                     results.push(patch_file_result(&pf.path, &applied));
-                    if applied.content != original
-                        || is_path_rename
-                        || pf.copy_from.is_some()
-                        || pf.is_creation
-                        || pf.is_deletion
-                    {
+                    if applied.content != original || path_write {
                         record_staged_patch_dest(&cwd, pf, &mut created, &mut deleted);
                     }
                 }
@@ -1438,6 +1438,76 @@ mod tests {
         )
         .unwrap();
         assert_eq!(code, exit::CONFLICTS);
+    }
+
+    /// A 100% copy into a new path still creates that file. Merge check must
+    /// not report success just because the copied bytes match the source.
+    #[test]
+    fn merge_check_identical_copy_is_changes_detected() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("src.rs"), "keep\n").unwrap();
+        let diff_path = tmp.path().join("copy.patch");
+        std::fs::write(
+            &diff_path,
+            "diff --git a/src.rs b/dst.rs\n\
+             similarity index 100%\n\
+             copy from src.rs\n\
+             copy to dst.rs\n",
+        )
+        .unwrap();
+        let mut global = GlobalFlags::test_with_cwd(tmp.path());
+        global.check = true;
+        let code = run(
+            PatchArgs {
+                action: PatchAction::Merge {
+                    file: Some(diff_path.to_string_lossy().into_owned()),
+                    stdin: false,
+                    allow_conflicts: false,
+                },
+                write: Default::default(),
+            },
+            &global,
+        )
+        .unwrap();
+        assert_eq!(code, exit::CHANGES_DETECTED);
+        assert!(
+            !tmp.path().join("dst.rs").exists(),
+            "merge check must not create the copy"
+        );
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("src.rs")).unwrap(),
+            "keep\n"
+        );
+    }
+
+    /// An empty new file is still a create. Merge check must not exit 0.
+    #[test]
+    fn merge_check_empty_create_is_changes_detected() {
+        let tmp = TempDir::new().unwrap();
+        let diff_path = tmp.path().join("create.patch");
+        std::fs::write(
+            &diff_path,
+            "diff --git a/.brand-new b/.brand-new\n\
+             new file mode 100644\n\
+             index 0000000..e69de29\n",
+        )
+        .unwrap();
+        let mut global = GlobalFlags::test_with_cwd(tmp.path());
+        global.check = true;
+        let code = run(
+            PatchArgs {
+                action: PatchAction::Merge {
+                    file: Some(diff_path.to_string_lossy().into_owned()),
+                    stdin: false,
+                    allow_conflicts: false,
+                },
+                write: Default::default(),
+            },
+            &global,
+        )
+        .unwrap();
+        assert_eq!(code, exit::CHANGES_DETECTED);
+        assert!(!tmp.path().join(".brand-new").exists());
     }
 
     #[cfg(unix)]
