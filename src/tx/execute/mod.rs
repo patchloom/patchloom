@@ -433,6 +433,10 @@ pub(crate) fn get_doc_root<'a>(
     cwd: &Path,
 ) -> anyhow::Result<&'a mut serde_json::Value> {
     let file_path = cwd.join(path);
+    // Collapse `..` after a directory symlink before the read. A lexical
+    // decoy must not be parsed and then written onto the resolved file.
+    let file_path = crate::containment::path_for_io_entry(&file_path)
+        .map_err(|err| anyhow::anyhow!("failed to resolve path {path}: {err}"))?;
 
     if !doc_cache.contains_key(&file_path) {
         let content =
@@ -672,6 +676,10 @@ pub(crate) fn execute_doc_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::Re
             _ => "",
         };
         let file_path = tx.cwd.join(path);
+        // Collapse `..` after a directory symlink before the exists check.
+        // The joined spelling is not the file Windows opens.
+        let file_path = crate::containment::path_for_io_entry(&file_path)
+            .map_err(|err| anyhow::anyhow!("failed to resolve path {path}: {err}"))?;
         if !tx.path_present_for_if_exists(&file_path) {
             return Ok(());
         }
