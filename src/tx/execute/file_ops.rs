@@ -136,6 +136,9 @@ pub(crate) fn execute_file_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::R
 
         Operation::FileDelete { path, if_exists } => {
             let file_path = tx.cwd.join(path);
+            // Collapse `..` after directory symlinks before exists/unlink.
+            // The joined spelling is not a safe open path on Windows.
+            let file_path = crate::containment::path_for_io_entry(&file_path)?;
             // Allow regular files, symlinks (unlink only), FIFO/socket/device.
             // Refuse real directories only (#2087). Use path_entry_exists so
             // dangling symlinks are still unlinkable (Path::exists follows).
@@ -223,8 +226,8 @@ pub(crate) fn execute_file_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::R
             crate::ops::file::ensure_not_windows_illegal_dest(std::path::Path::new(from), from)?;
             crate::ops::file::ensure_not_windows_ads_path(std::path::Path::new(to), to)?;
             crate::ops::file::ensure_not_windows_illegal_dest(std::path::Path::new(to), to)?;
-            let src_path = tx.cwd.join(from);
-            let dst_path = tx.cwd.join(to);
+            let src_path = crate::containment::path_for_io_entry(&tx.cwd.join(from))?;
+            let dst_path = crate::containment::path_for_io_entry(&tx.cwd.join(to))?;
 
             if tx.deletions.contains(&src_path) {
                 return Err(std::io::Error::new(

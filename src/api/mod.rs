@@ -799,23 +799,28 @@ pub(crate) fn library_abs_path(
     path: &Path,
     guard: Option<&PathGuard>,
 ) -> anyhow::Result<std::path::PathBuf> {
-    if let Some(g) = guard {
+    let joined = if let Some(g) = guard {
         ensure_contained(Some(g), path)?;
         if path.is_absolute() {
-            return Ok(path.to_path_buf());
+            path.to_path_buf()
+        } else {
+            g.canon_root().join(path)
         }
-        return Ok(g.canon_root().join(path));
-    }
-    if path.is_absolute() {
-        return Ok(path.to_path_buf());
-    }
-    absolute_for_engine(path).map_err(|e| {
-        crate::fallback::EditError::new(
-            crate::fallback::EditErrorKind::OperationFailed,
-            format!("failed to resolve path {}: {e}", path.display()),
-        )
-        .into()
-    })
+    } else if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        absolute_for_engine(path).map_err(|err| resolve_path_err(path, err))?
+    };
+    // Exists, read, and write must see the same path the guard allowed.
+    crate::containment::path_for_io(&joined).map_err(|err| resolve_path_err(path, err))
+}
+
+fn resolve_path_err(path: &Path, err: impl std::fmt::Display) -> anyhow::Error {
+    crate::fallback::EditError::new(
+        crate::fallback::EditErrorKind::OperationFailed,
+        format!("failed to resolve path {}: {err}", path.display()),
+    )
+    .into()
 }
 
 /// Path string to put on an engine `Operation`.
@@ -830,23 +835,21 @@ pub(crate) fn library_abs_path_entry(
     path: &Path,
     guard: Option<&PathGuard>,
 ) -> anyhow::Result<std::path::PathBuf> {
-    if let Some(g) = guard {
+    let joined = if let Some(g) = guard {
         ensure_contained_entry(Some(g), path)?;
         if path.is_absolute() {
-            return Ok(path.to_path_buf());
+            path.to_path_buf()
+        } else {
+            g.canon_root().join(path)
         }
-        return Ok(g.canon_root().join(path));
-    }
-    if path.is_absolute() {
-        return Ok(path.to_path_buf());
-    }
-    absolute_for_engine(path).map_err(|e| {
-        crate::fallback::EditError::new(
-            crate::fallback::EditErrorKind::OperationFailed,
-            format!("failed to resolve path {}: {e}", path.display()),
-        )
-        .into()
-    })
+    } else if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        absolute_for_engine(path).map_err(|err| resolve_path_err(path, err))?
+    };
+    // Keep the final entry name. Collapse `..` in the parent so delete does
+    // not unlink a lexical path outside the project.
+    crate::containment::path_for_io_entry(&joined).map_err(|err| resolve_path_err(path, err))
 }
 
 pub(crate) fn library_op_path(path: &Path, abs: &Path, guard: Option<&PathGuard>) -> String {

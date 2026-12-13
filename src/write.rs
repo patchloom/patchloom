@@ -944,6 +944,11 @@ pub(crate) fn atomic_write(path: &Path, content: &str, policy: &WritePolicy) -> 
 /// Byte create, append, and prepend use this so a non-UTF-8 payload is not
 /// rejected as text before the commit (#2790).
 pub(crate) fn atomic_write_bytes(path: &Path, content: &[u8]) -> anyhow::Result<()> {
+    // Collapse `..` with the same symlink walk as PathGuard before any
+    // exists/create. The original spelling is not a safe open path.
+    let opened = crate::containment::path_for_io(path)
+        .with_context(|| format!("failed to resolve path {}", path.display()))?;
+    let path = opened.as_path();
     // Resolve live symlinks: write to the target file, not the symlink entry
     // (#1230). Without this, persist() (rename) replaces the symlink directory
     // entry with a regular file, destroying the symlink and leaving the target

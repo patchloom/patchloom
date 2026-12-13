@@ -620,7 +620,9 @@ pub fn file_prepend(
 /// Same Apply path as [`file_create`]: PathGuard (entry check and follow
 /// check), one backup session on [`EditResult::backup_session`], and the
 /// hardlink-preserving commit. `force` overwrites a binary or invalid UTF-8
-/// file. A symlink destination is refused (#2790).
+/// file. A symlink destination is refused (#2790). A spelling the guard
+/// accepts is written at the resolved path, including `..` after a directory
+/// symlink. Permission and sharing errors match [`file_append_bytes`].
 pub fn file_create_bytes(
     path: &Path,
     content: &[u8],
@@ -634,7 +636,8 @@ pub fn file_create_bytes(
 /// Append raw bytes to an existing file.
 ///
 /// The bytes are added as they are. A non-UTF-8 slice is not an encoding
-/// error. The file must exist (#2790).
+/// error. The file must exist (#2790). A permission or sharing error is
+/// `invalid_input` and includes the OS error. NotFound stays an IO error.
 pub fn file_append_bytes(
     path: &Path,
     content: &[u8],
@@ -647,6 +650,7 @@ pub fn file_append_bytes(
 /// Prepend raw bytes to an existing file.
 ///
 /// The bytes are inserted at the start as they are. The file must exist (#2790).
+/// A permission or sharing error is `invalid_input` and includes the OS error.
 pub fn file_prepend_bytes(
     path: &Path,
     content: &[u8],
@@ -709,8 +713,7 @@ fn file_write_bytes(
             }));
         }
         if content.is_empty() {
-            let original =
-                std::fs::read(abs).with_context(|| format!("failed to read {display}"))?;
+            let original = crate::files::read_existing_bytes(abs, &display)?;
             return Ok(super::build_edit_result(
                 &display,
                 String::from_utf8_lossy(&original).into_owned(),
@@ -724,12 +727,12 @@ fn file_write_bytes(
 
     let original = if is_create {
         if path_entry_exists(abs) && crate::ops::file::is_regular_file_for_backup(abs) {
-            std::fs::read(abs).with_context(|| format!("failed to read {display}"))?
+            crate::files::read_existing_bytes(abs, &display)?
         } else {
             Vec::new()
         }
     } else {
-        std::fs::read(abs).with_context(|| format!("failed to read {display}"))?
+        crate::files::read_existing_bytes(abs, &display)?
     };
     let mut new_bytes = Vec::with_capacity(original.len() + content.len());
     if is_create {
@@ -991,3 +994,7 @@ mod tests {
         assert!(!outside.exists());
     }
 }
+
+#[cfg(test)]
+#[path = "file_host_tests.rs"]
+mod file_host_tests;

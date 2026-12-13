@@ -1884,6 +1884,30 @@ fn sha256_hex_for_delete_rename_delete_rejects_target_bytes() {
 }
 
 #[test]
+fn expected_sha256_delete_directory_is_invalid_input() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    std::fs::write(dir.path().join("sub").join("a.txt"), "keep\n").unwrap();
+    let plan: crate::plan::Plan = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "expected_sha256": {"sub": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+        "operations": [{"op": "file.delete", "path": "sub"}]
+    }))
+    .unwrap();
+    let report = crate::tx::execute_plan_direct(plan, dir.path(), None).unwrap();
+    assert_eq!(
+        report.error_kind.as_deref(),
+        Some("invalid_input"),
+        "{report:?}"
+    );
+    assert!(
+        report.error.as_deref().unwrap_or("").contains("not a file"),
+        "{report:?}"
+    );
+    assert!(dir.path().join("sub").join("a.txt").is_file());
+}
+
+#[test]
 fn expected_sha256_delete_regular_file_uses_file_bytes() {
     let dir = TempDir::new().unwrap();
     let body = "hello\n";

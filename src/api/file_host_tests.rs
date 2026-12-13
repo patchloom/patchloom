@@ -1,0 +1,220 @@
+use std::path::{Component, Path, PathBuf};
+
+use super::{file_append_bytes, file_create_bytes, file_delete};
+use crate::api::ApplyMode;
+use crate::containment::{AbsolutePathPolicy, PathGuard};
+
+fn try_symlink_dir(target: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_dir(target, link).is_ok()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, link);
+        false
+    }
+}
+
+fn lexical_collapse(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// A directory symlink plus `..` can resolve inside the project while the
+/// original spelling lexically leaves it. Create and append must use the
+/// resolved file.
+#[test]
+fn file_bytes_dotdot_through_dir_symlink_stays_inside() {
+    let sandbox = tempfile::TempDir::new().unwrap();
+    let mut proj = sandbox.path().to_path_buf();
+    for name in ["d1", "d2", "d3", "d4", "d5", "d6"] {
+        proj.push(name);
+    }
+    proj.push("proj");
+    let nested = proj.join("a").join("b").join("c").join("d").join("e");
+    std::fs::create_dir_all(&nested).unwrap();
+    let inside = proj.join("inside.txt");
+    std::fs::write(&inside, b"payload").unwrap();
+    let link = proj.join("sub");
+    if !try_symlink_dir(&nested, &link) {
+        return;
+    }
+    let mut rel = PathBuf::from("sub");
+    for _ in 0..5 {
+        rel.push("..");
+    }
+    rel.push("inside.txt");
+    let lexical = lexical_collapse(&proj.join(&rel));
+    assert!(
+        lexical.starts_with(sandbox.path()),
+        "lexical {} left the sandbox",
+        lexical.display()
+    );
+    assert!(
+        !lexical.starts_with(&proj),
+        "lexical {} stayed in the project; the fixture does not escape",
+        lexical.display()
+    );
+    let guard = PathGuard::new(proj.clone(), AbsolutePathPolicy::Reject).unwrap();
+    assert!(
+        guard.check_path(rel.to_str().unwrap()).is_ok(),
+        "guard must allow the resolved path"
+    );
+
+    let err = file_create_bytes(&rel, b"new", false, ApplyMode::Apply, Some(&guard)).unwrap_err();
+    assert!(
+        crate::fallback::is_already_exists(&err),
+        "create must see the resolved file, got {err}"
+    );
+    assert_eq!(std::fs::read(&inside).unwrap(), b"payload");
+    assert!(!lexical.exists(), "create wrote {}", lexical.display());
+
+    let appended = file_append_bytes(&rel, b"!", ApplyMode::Apply, Some(&guard)).unwrap();
+    assert!(appended.applied, "{appended:?}");
+    assert_eq!(std::fs::read(&inside).unwrap(), b"payload!");
+    assert!(!lexical.exists(), "append wrote {}", lexical.display());
+    let sessions = crate::backup::list_sessions(&proj).unwrap();
+    let manifest = proj
+        .join(".patchloom")
+        .join("backups")
+        .join(&sessions[0].timestamp)
+        .join("manifest.json");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    assert!(
+        !text.contains(".."),
+        "backup manifest kept a parent segment: {text}"
+    );
+
+    std::fs::remove_file(&inside).unwrap();
+    let created = file_create_bytes(&rel, b"fresh", false, ApplyMode::Apply, Some(&guard)).unwrap();
+    assert!(created.applied, "{created:?}");
+    assert_eq!(std::fs::read(&inside).unwrap(), b"fresh");
+    assert!(!lexical.exists(), "create wrote {}", lexical.display());
+}
+
+/// Delete of the same spelling must remove the resolved file and must not
+/// remove a file at the lexical `..` path. The backup manifest must not keep `..`.
+#[test]
+fn file_delete_dotdot_through_dir_symlink_removes_resolved_file() {
+    let sandbox = tempfile::TempDir::new().unwrap();
+    let mut proj = sandbox.path().to_path_buf();
+    for name in ["d1", "d2", "d3", "d4", "d5", "d6"] {
+        proj.push(name);
+    }
+    proj.push("proj");
+    let nested = proj.join("a").join("b").join("c").join("d").join("e");
+    std::fs::create_dir_all(&nested).unwrap();
+    let inside = proj.join("inside.txt");
+    std::fs::write(&inside, b"payload").unwrap();
+    let link = proj.join("sub");
+    if !try_symlink_dir(&nested, &link) {
+        return;
+    }
+    let mut rel = PathBuf::from("sub");
+    for _ in 0..5 {
+        rel.push("..");
+    }
+    rel.push("inside.txt");
+    let lexical = lexical_collapse(&proj.join(&rel));
+    if let Some(parent) = lexical.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(&lexical, b"decoy").unwrap();
+    let guard = PathGuard::new(proj.clone(), AbsolutePathPolicy::Reject).unwrap();
+    assert!(guard.check_path_entry(rel.to_str().unwrap()).is_ok());
+
+    let deleted = file_delete(&rel, ApplyMode::Apply, Some(&guard)).unwrap();
+    assert!(deleted.applied, "{deleted:?}");
+    assert!(!inside.exists(), "resolved file must be removed");
+    assert_eq!(std::fs::read(&lexical).unwrap(), b"decoy");
+    let sessions = crate::backup::list_sessions(&proj).unwrap();
+    let manifest = std::fs::read_to_string(
+        proj.join(".patchloom")
+            .join("backups")
+            .join(&sessions[0].timestamp)
+            .join("manifest.json"),
+    )
+    .unwrap();
+    assert!(!manifest.contains(".."), "{manifest}");
+}
+
+#[test]
+fn file_append_bytes_unreadable_is_invalid_input() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("locked.txt");
+    std::fs::write(&file, b"hello").unwrap();
+    let hold = hold_exclusive(&file);
+    if std::fs::read(&file).is_ok() {
+        drop(hold);
+        restore_mode(&file);
+        return;
+    }
+    let err = file_append_bytes(&file, b"x", ApplyMode::Apply, None).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        crate::exit::is_invalid_input(&err),
+        "permission must be invalid_input, got {err:#}"
+    );
+    assert!(msg.contains("failed to read"), "{msg}");
+    assert!(msg.contains("locked.txt"), "{msg}");
+    assert!(
+        msg.contains("Permission")
+            || msg.contains("os error")
+            || msg.contains("denied")
+            || msg.contains("being used"),
+        "OS detail missing from Display: {msg}"
+    );
+    assert_eq!(msg.matches("failed to read").count(), 1, "{msg}");
+    drop(hold);
+    restore_mode(&file);
+    assert_eq!(std::fs::read(&file).unwrap(), b"hello");
+}
+
+fn restore_mode(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+fn hold_exclusive(path: &Path) -> Option<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        None
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .ok()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
+}
