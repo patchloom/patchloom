@@ -1045,7 +1045,7 @@ Use these when the change already exists as a unified diff.
 
 - **What it does:** Three-way merges a unified diff. Conflicts emit `<<<<<<< patchloom (ours)` / `=======` / `>>>>>>> patch (theirs)` markers.
 - **Use when:** Patch context is stale but you still want partial replay instead of regenerating the diff.
-- **Flags:** `--check` reports `clean`/`merged`/`conflict` per file. Conflicts block `--apply` unless `--allow-conflicts`. Exit **8** (`CONFLICTS`) when conflicts remain.
+- **Flags:** `--check` reports `clean`/`merged`/`conflict` per file. A 100% copy or an empty new file is exit 2 even when the bytes match the loaded text. Conflicts block `--apply` unless `--allow-conflicts`. Exit **8** (`CONFLICTS`) when conflicts remain.
 
 ## `tidy` actions
 
