@@ -572,6 +572,69 @@ fn fix_trims_trailing_whitespace() {
 }
 
 #[test]
+fn fix_dotdot_through_dir_symlink_updates_resolved_file() {
+    let sandbox = TempDir::new().unwrap();
+    let mut proj = sandbox.path().to_path_buf();
+    for name in ["d1", "d2", "d3", "d4", "d5", "d6"] {
+        proj.push(name);
+    }
+    proj.push("proj");
+    let nested = proj.join("a").join("b").join("c").join("d").join("e");
+    std::fs::create_dir_all(&nested).unwrap();
+    let link = proj.join("sub");
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&nested, &link).is_ok();
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_dir(&nested, &link).is_ok();
+    #[cfg(not(any(unix, windows)))]
+    let linked = false;
+    if !linked {
+        return;
+    }
+    let mut rel = std::path::PathBuf::from("sub");
+    for _ in 0..5 {
+        rel.push("..");
+    }
+    rel.push("inside.txt");
+    let lexical = {
+        let mut out = std::path::PathBuf::new();
+        for component in proj.join(&rel).components() {
+            match component {
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                std::path::Component::CurDir => {}
+                other => out.push(other),
+            }
+        }
+        out
+    };
+    assert!(lexical.starts_with(sandbox.path()) && !lexical.starts_with(&proj));
+    if let Some(parent) = lexical.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(&lexical, b"keep decoy  \n").unwrap();
+    let inside = proj.join("inside.txt");
+    std::fs::write(&inside, b"keep inside  \n").unwrap();
+    let mut global = GlobalFlags::test_with_cwd(&proj);
+    global.trim_trailing_whitespace = true;
+    global.apply = true;
+    let args = TidyArgs {
+        action: TidyAction::Fix {
+            paths: vec![rel.to_string_lossy().replace('\\', "/")],
+            dedent: None,
+            indent: None,
+            lines: None,
+        },
+        write: Default::default(),
+    };
+    let code = run(args, &global).unwrap();
+    assert_eq!(code, exit::SUCCESS);
+    assert_eq!(std::fs::read_to_string(&inside).unwrap(), "keep inside\n");
+    assert_eq!(std::fs::read_to_string(&lexical).unwrap(), "keep decoy  \n");
+}
+
+#[test]
 fn fix_is_idempotent_on_clean_file() {
     let tmp = TempDir::new().unwrap();
     let file = tmp.path().join("clean.txt");

@@ -296,6 +296,16 @@ pub(super) fn run_fix(
         files_from_list.as_deref(),
         None,
     )?;
+    // Collapse `..` after a directory symlink before the read. The joined
+    // spelling is not the file Windows opens, and the later write follows
+    // that spelling onto the resolved file.
+    let fix_file_paths = fix_file_paths
+        .iter()
+        .map(|path| {
+            crate::containment::path_for_io_entry(path)
+                .map_err(|err| anyhow::anyhow!("failed to resolve path {}: {err}", path.display()))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
     // Empty --files-from is invalid_input, not a successful no-op (#1796).
     crate::files::ensure_files_from_nonempty(global, &fix_file_paths)?;
     let glob_roots = crate::collect_glob_roots_from_global(&paths, global, Some(&cwd))?;
