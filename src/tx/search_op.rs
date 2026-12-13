@@ -88,6 +88,9 @@ pub(crate) fn execute_search_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow:
     let ctx_after = after_context.or(*context).unwrap_or(0);
 
     let resolved = tx.cwd.join(path);
+    // Collapse `..` after a directory symlink before the read.
+    let resolved = crate::containment::path_for_io_entry(&resolved)
+        .map_err(|err| anyhow::anyhow!("failed to resolve path {path}: {err}"))?;
     let is_dir = resolved.is_dir();
     // Parallel collect (same WalkBuilder::build_parallel engine as CLI) when
     // the files/cli walker is available. Search is read-only: do not insert
