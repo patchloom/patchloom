@@ -606,6 +606,9 @@ pub(crate) fn execute_read_op(
     tx: &mut TxState<'_>,
 ) -> anyhow::Result<()> {
     let file_path = tx.cwd.join(path);
+    // Collapse `..` after a directory symlink before the read.
+    let file_path = crate::containment::path_for_io_entry(&file_path)
+        .map_err(|err| anyhow::anyhow!("failed to resolve path {path}: {err}"))?;
     // Ensure file is loaded into pending (mutable borrow), then release it.
     read_file_content(tx.pending, tx.existed_before, &file_path)?;
     // Re-borrow immutably to avoid cloning the entire file content.
