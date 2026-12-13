@@ -223,6 +223,26 @@ pub fn load_text_strict(path: &Path, display: &str) -> anyhow::Result<String> {
     }
 }
 
+/// Read file bytes for a byte create, append, or prepend.
+///
+/// Same IO mapping as [`load_text_strict`]: NotFound stays an `io::Error`,
+/// and any other read error is [`crate::exit::InvalidInputError`] whose
+/// `Display` includes the OS text. Binary and non-UTF-8 bytes are returned
+/// as-is (#2790).
+pub(crate) fn read_existing_bytes(path: &Path, display: &str) -> anyhow::Result<Vec<u8>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(bytes),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let msg = format!("failed to read {display}: {err}");
+            Err(anyhow::Error::new(err).context(msg))
+        }
+        Err(err) => Err(crate::exit::InvalidInputError {
+            msg: format!("failed to read {display}: {err}"),
+        }
+        .into()),
+    }
+}
+
 /// True when `path` is a regular file (or symlink to one) safe to open for
 /// text/binary probes. FIFOs, sockets, devices, and directories return false so
 /// callers never block forever on open (#2113 family).

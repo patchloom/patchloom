@@ -400,7 +400,11 @@ impl BackupSession {
     /// If the file does not exist, records it as a "created" action.
     pub fn save_before_write(&mut self, file_path: &Path) -> anyhow::Result<()> {
         let openable = crate::containment::prefer_openable_path(file_path);
-        let file_path = openable.as_path();
+        // A relative backup path that still contains `..` is joined under the
+        // session directory and can leave the project. Store the resolved file.
+        let resolved = crate::containment::path_for_io(&openable)
+            .with_context(|| format!("failed to resolve path {}", file_path.display()))?;
+        let file_path = resolved.as_path();
         // Content writes through a symlink rewrite the regular target (#1230).
         // Record that target so undo restores the file, not the link (#2491).
         let record_path =
@@ -453,7 +457,11 @@ impl BackupSession {
     /// Record a file that was deleted by the apply operation.
     pub fn save_before_delete(&mut self, file_path: &Path) -> anyhow::Result<()> {
         let openable = crate::containment::prefer_openable_path(file_path);
-        let file_path = openable.as_path();
+        // Same session-join rule as save_before_write. Keep the final entry
+        // name so a symlink delete does not back up the target.
+        let resolved = crate::containment::path_for_io_entry(&openable)
+            .with_context(|| format!("failed to resolve path {}", file_path.display()))?;
+        let file_path = resolved.as_path();
         let rel = sanitize_rel_path(file_path, &self.project_root);
         let rel_str = rel.to_string_lossy().to_string();
 
@@ -913,13 +921,7 @@ pub fn restore_path_from_latest_backup(project_root: &Path, path: &Path) -> anyh
         let session_dir = session_dir_under_backup(project_root, &manifest.timestamp)?;
         let (full, recorded) = load_session_manifest(&session_dir, &manifest.timestamp)?;
         let root = project_root_for_restore(project_root, recorded);
-        let rel = sanitize_rel_path(path, &root);
-        let rel_str = rel.to_string_lossy();
-        let abs_str = path.to_string_lossy();
-        let hit = full
-            .entries
-            .iter()
-            .any(|e| e.path == rel_str || e.path == abs_str);
+        let hit = manifest_has_path(&full.entries, path, &root);
         if hit {
             return restore_path_from_session(project_root, &manifest.timestamp, path);
         }
@@ -956,15 +958,7 @@ pub fn restore_path_from_session_with_guard(
     let project_root_buf = project_root_for_restore(project_root, recorded);
     let project_root = project_root_buf.as_path();
 
-    let rel = sanitize_rel_path(path, project_root);
-    let rel_str = rel.to_string_lossy();
-    let abs_str = path.to_string_lossy();
-
-    let Some(entry) = manifest
-        .entries
-        .iter()
-        .find(|e| e.path == rel_str || e.path == abs_str)
-    else {
+    let Some(entry) = find_manifest_entry(&manifest.entries, path, project_root) else {
         return Ok(false);
     };
 
@@ -1004,13 +998,7 @@ pub fn restore_path_from_session_with_guard(
         FileAction::Created => {
             if let Some(from) = entry.renamed_from.as_deref() {
                 let src = resolve_restore_path(project_root, from);
-                if target.exists() && !src.exists() {
-                    std::fs::rename(&target, &src).with_context(|| {
-                        format!("undo directory rename {} -> {}", entry.path, from)
-                    })?;
-                    return Ok(true);
-                }
-                return Ok(false);
+                return undo_recorded_dir_rename(&target, &src, &entry.path, from);
             }
             refuse_restore_onto_non_regular(&target, &entry.path)?;
             if target.exists() {
@@ -1039,6 +1027,66 @@ pub fn restore_path_from_session_with_guard(
             Ok(true)
         }
     }
+}
+
+/// Spellings that may name one manifest row.
+///
+/// A write through a symlink stores the regular target. Restore of the link
+/// path has to try that target or it returns false and leaves the edit.
+fn path_spellings(path: &Path, project_root: &Path) -> Vec<String> {
+    let mut out = vec![
+        sanitize_rel_path(path, project_root)
+            .to_string_lossy()
+            .into_owned(),
+        path.to_string_lossy().into_owned(),
+    ];
+    if let Some(target) = regular_target_of_symlink(path) {
+        out.push(
+            sanitize_rel_path(&target, project_root)
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    out
+}
+
+fn manifest_has_path(entries: &[ManifestEntry], path: &Path, project_root: &Path) -> bool {
+    let spells = path_spellings(path, project_root);
+    entries
+        .iter()
+        .any(|entry| spells.iter().any(|s| s == &entry.path))
+}
+
+fn find_manifest_entry<'a>(
+    entries: &'a [ManifestEntry],
+    path: &Path,
+    project_root: &Path,
+) -> Option<&'a ManifestEntry> {
+    let spells = path_spellings(path, project_root);
+    entries
+        .iter()
+        .find(|entry| spells.iter().any(|s| s == &entry.path))
+}
+
+/// Undo a directory rename recorded as Created + `renamed_from`.
+///
+/// A case-only rename on a case-insensitive volume leaves both names in
+/// place. `!src.exists()` is false then, so the rename still has to run.
+fn undo_recorded_dir_rename(
+    target: &Path,
+    src: &Path,
+    dest_rel: &str,
+    from_rel: &str,
+) -> anyhow::Result<bool> {
+    let case_only = target.exists()
+        && same_case_insensitive_file(target, src)
+        && is_case_only_path_pair(dest_rel, from_rel);
+    if (target.exists() && !src.exists()) || case_only {
+        std::fs::rename(target, src)
+            .with_context(|| format!("undo directory rename {dest_rel} -> {from_rel}"))?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn is_case_only_path_pair(a: &str, b: &str) -> bool {
@@ -1228,10 +1276,7 @@ pub fn restore_session_with_guard(
             FileAction::Created => {
                 if let Some(from) = entry.renamed_from.as_deref() {
                     let src = resolve_restore_path(project_root, from);
-                    if target.exists() && !src.exists() {
-                        std::fs::rename(&target, &src).with_context(|| {
-                            format!("undo directory rename {} -> {}", entry.path, from)
-                        })?;
+                    if undo_recorded_dir_rename(&target, &src, &entry.path, from)? {
                         restored += 1;
                     }
                     continue;
@@ -1847,6 +1892,73 @@ mod tests {
         assert!(ok);
         assert_eq!(on_disk_file_name(&original).as_deref(), Some("Hello.txt"));
         assert_eq!(std::fs::read_to_string(&original).unwrap(), "payload\n");
+    }
+
+    /// Case-only directory rename is one Created row. On a case-insensitive
+    /// volume both names exist, and undo must still restore the original case.
+    #[test]
+    fn restore_case_only_dir_rename_restores_original_casing() {
+        let dir = TempDir::new().unwrap();
+        if !fs_is_case_insensitive(dir.path()) {
+            return;
+        }
+        let original = dir.path().join("HelloDir");
+        std::fs::create_dir(&original).unwrap();
+        std::fs::write(original.join("f.txt"), "keep\n").unwrap();
+        let renamed = dir.path().join("hellodir");
+        let mut session = BackupSession::new(dir.path()).unwrap();
+        session.save_before_dir_rename(&original, &renamed).unwrap();
+        let ts = session.finalize().unwrap().unwrap();
+        std::fs::rename(&original, &renamed).unwrap();
+        assert_eq!(on_disk_file_name(&original).as_deref(), Some("hellodir"));
+
+        let restored = restore_session(dir.path(), &ts).unwrap();
+        assert_eq!(restored, 1, "directory case must count as restored");
+        assert_eq!(on_disk_file_name(&original).as_deref(), Some("HelloDir"));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("HelloDir").join("f.txt")).unwrap(),
+            "keep\n"
+        );
+    }
+
+    #[test]
+    fn restore_path_from_latest_backup_follows_symlink_to_target() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("target.txt");
+        let link = dir.path().join("link.txt");
+        std::fs::write(&target, "orig").unwrap();
+        if !try_symlink_file(&target, &link) {
+            return;
+        }
+        let mut session = BackupSession::new(dir.path()).unwrap();
+        session.save_before_write(&link).unwrap();
+        let ts = session.finalize().unwrap().unwrap();
+        std::fs::write(&target, "changed").unwrap();
+
+        let ok = restore_path_from_latest_backup(dir.path(), &link).unwrap();
+        assert!(ok, "link path must match the stored target");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "orig");
+        assert!(
+            link.symlink_metadata().unwrap().file_type().is_symlink(),
+            "undo must not replace the link entry"
+        );
+        let _ = ts;
+    }
+
+    fn try_symlink_file(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, link).is_ok()
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, link);
+            false
+        }
     }
 
     /// `save_before_write` must not `fs::copy` a FIFO (blocks forever).

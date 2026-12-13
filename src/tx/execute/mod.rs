@@ -831,6 +831,34 @@ fn entry_hash_source(path: &Path) -> anyhow::Result<EntryHash> {
     }
 }
 
+/// A directory or other non-file is not a missing file. Hash checks must
+/// say `invalid_input` so agents do not treat the path as absent.
+fn existing_non_file_error(abs: &Path, rel: &str) -> Option<anyhow::Error> {
+    use crate::ops::file::{PathEntryKind, classify_path_entry};
+    match classify_path_entry(abs) {
+        PathEntryKind::RealDirectory => Some(
+            crate::exit::InvalidInputError {
+                msg: format!("target is not a file: {rel}"),
+            }
+            .into(),
+        ),
+        PathEntryKind::Special => {
+            let meta = std::fs::symlink_metadata(abs).ok()?;
+            if meta.file_type().is_symlink() {
+                None
+            } else {
+                Some(
+                    crate::exit::InvalidInputError {
+                        msg: format!("target is not a file: {rel}"),
+                    }
+                    .into(),
+                )
+            }
+        }
+        PathEntryKind::Missing | PathEntryKind::RegularFile => None,
+    }
+}
+
 fn staged_original_bytes(tx: &TxState<'_>, abs: &Path) -> Option<Vec<u8>> {
     let (original, _) = tx.pending.get(abs)?;
     if tx.existed_before.contains(abs) {
@@ -880,13 +908,19 @@ pub(crate) fn enforce_expected_sha256(
     let got = if entry {
         match entry_hash_source(&abs)? {
             EntryHash::Link(bytes) => Some(bytes),
-            EntryHash::Missing => staged_original_bytes(tx, &abs),
+            EntryHash::Missing => {
+                if let Some(err) = existing_non_file_error(&abs, rel) {
+                    return Err(err);
+                }
+                staged_original_bytes(tx, &abs)
+            }
             EntryHash::FileText => {
                 if tx.pending.contains_key(&abs) {
                     staged_original_bytes(tx, &abs)
                 } else {
                     // Same bytes as `sha256_hex_for_delete_rename` (#2792).
                     // A race to missing stays the stale "file is missing" report.
+                    // A directory is `EntryHash::Missing`, not this arm.
                     match crate::ops::read::delete_rename_hash_bytes(&abs) {
                         Ok(bytes) => Some(bytes),
                         Err(err) if crate::exit::is_io_not_found(&err) => None,
@@ -899,6 +933,8 @@ pub(crate) fn enforce_expected_sha256(
         staged_original_bytes(tx, &abs)
     } else if abs.is_file() {
         read_text_bytes(&abs, rel)?
+    } else if let Some(err) = existing_non_file_error(&abs, rel) {
+        return Err(err);
     } else {
         None
     };

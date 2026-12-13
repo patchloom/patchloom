@@ -787,6 +787,43 @@ fn reject_absolute_components(path: &str, p: &Path, root: &Path) -> Result<(), C
     Ok(())
 }
 
+/// Path to open, create, or back up.
+///
+/// `PathGuard` follows a directory symlink before it collapses `..`. A later
+/// `create` or `copy` of the original spelling lets Windows collapse `..`
+/// lexically and create the file outside the project. Spellings with no `..`
+/// stay unchanged so a final symlink entry is not followed here.
+pub(crate) fn path_for_io(path: &Path) -> std::io::Result<PathBuf> {
+    if !path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Ok(path.to_path_buf());
+    }
+    canonicalize_or_ancestor(path)
+}
+
+/// Like [`path_for_io`], but the final component is not followed.
+///
+/// Delete and rename unlink that entry. Resolving only the parent keeps a
+/// symlink or junction name while still collapsing `..` after a directory
+/// symlink.
+pub(crate) fn path_for_io_entry(path: &Path) -> std::io::Result<PathBuf> {
+    if !path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Ok(path.to_path_buf());
+    }
+    let Some(name) = path.file_name() else {
+        return path_for_io(path);
+    };
+    let Some(parent) = path.parent() else {
+        return path_for_io(path);
+    };
+    Ok(path_for_io(parent)?.join(name))
+}
+
 /// Canonicalize a path, or if it doesn't exist, canonicalize the nearest
 /// existing ancestor and append the remaining components.
 ///

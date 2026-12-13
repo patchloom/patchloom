@@ -610,6 +610,8 @@ pub fn ensure_not_windows_illegal_dest(
 /// points are unlinked via .NET `Directory.Delete` (maps to
 /// `RemoveDirectoryW` on the reparse point). Never `remove_dir_all`.
 pub fn unlink_path_entry(path: &Path) -> std::io::Result<()> {
+    let opened = crate::containment::path_for_io_entry(path)?;
+    let path = opened.as_path();
     let meta = std::fs::symlink_metadata(path)?;
     #[cfg(windows)]
     if is_windows_reparse_point(&meta) && is_windows_directory_entry(&meta) {
