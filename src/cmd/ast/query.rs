@@ -1153,6 +1153,62 @@ mod tests {
     use std::fs;
     use tempfile::TempDir;
 
+    #[test]
+    fn read_dotdot_through_dir_symlink_reads_resolved_file() {
+        let sandbox = TempDir::new().unwrap();
+        let mut proj = sandbox.path().to_path_buf();
+        for name in ["d1", "d2", "d3", "d4", "d5", "d6"] {
+            proj.push(name);
+        }
+        proj.push("proj");
+        let nested = proj.join("a").join("b").join("c").join("d").join("e");
+        fs::create_dir_all(&nested).unwrap();
+        let link = proj.join("sub");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&nested, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&nested, &link).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+        if !linked {
+            return;
+        }
+        let mut rel = std::path::PathBuf::from("sub");
+        for _ in 0..5 {
+            rel.push("..");
+        }
+        rel.push("inside.rs");
+        let lexical = {
+            let mut out = std::path::PathBuf::new();
+            for component in proj.join(&rel).components() {
+                match component {
+                    std::path::Component::ParentDir => {
+                        out.pop();
+                    }
+                    std::path::Component::CurDir => {}
+                    other => out.push(other),
+                }
+            }
+            out
+        };
+        assert!(lexical.starts_with(sandbox.path()) && !lexical.starts_with(&proj));
+        assert!(!lexical.exists());
+        fs::write(proj.join("inside.rs"), "fn marker() {}\n").unwrap();
+        let mut global = GlobalFlags::test_with_cwd(&proj);
+        global.quiet = true;
+        let code = run_read(
+            ReadArgs {
+                path: rel.to_string_lossy().replace('\\', "/"),
+                symbol: "marker".into(),
+                context: 0,
+                lang: Some("rust".into()),
+            },
+            &global,
+        )
+        .unwrap();
+        assert_eq!(code, exit::SUCCESS, "ast read must open the resolved file");
+    }
+
     fn assert_search_timeout(result: anyhow::Result<u8>) {
         match result {
             Ok(code) => {
