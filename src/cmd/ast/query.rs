@@ -1097,6 +1097,24 @@ pub struct DiffArgs {
     pub lang: Option<String>,
 }
 
+/// Path of `target` relative to `cwd`, after both are canonicalized.
+fn repo_relative_path(cwd: &std::path::Path, target: &std::path::Path) -> Option<String> {
+    fn rel_string(rel: &std::path::Path) -> Option<String> {
+        if rel.as_os_str().is_empty() {
+            return None;
+        }
+        Some(rel.to_string_lossy().replace('\\', "/"))
+    }
+    if let Ok(rel) = target.strip_prefix(cwd)
+        && let Some(text) = rel_string(rel)
+    {
+        return Some(text);
+    }
+    let cwd_real = crate::containment::safe_canonicalize(cwd).ok()?;
+    let target_real = crate::containment::safe_canonicalize(target).ok()?;
+    rel_string(target_real.strip_prefix(&cwd_real).ok()?)
+}
+
 pub(super) fn run_diff(args: DiffArgs, global: &GlobalFlags) -> anyhow::Result<u8> {
     let cwd = global.resolve_cwd()?;
     global.check_paths_contained(&cwd, [args.path.as_str()])?;
@@ -1105,16 +1123,14 @@ pub(super) fn run_diff(args: DiffArgs, global: &GlobalFlags) -> anyhow::Result<u
     // worktree read. Git stores the resolved name, not the spelling.
     let target = crate::containment::path_for_io_entry(&target)
         .map_err(|err| anyhow::anyhow!("failed to resolve path {}: {err}", args.path))?;
-    let git_path = target
-        .strip_prefix(&cwd)
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "failed to resolve path {}: outside the working directory",
-                args.path
-            )
-        })?
-        .to_string_lossy()
-        .replace('\\', "/");
+    // The resolved path may be canonical (/private/var, a simplified
+    // Windows path) while cwd is the temp path the process was given.
+    let git_path = repo_relative_path(&cwd, &target).ok_or_else(|| {
+        anyhow::anyhow!(
+            "failed to resolve path {}: outside the working directory",
+            args.path
+        )
+    })?;
     let lang = resolve_lang(
         args.lang.as_deref().map(parse_lang_hint).transpose()?,
         &target,
