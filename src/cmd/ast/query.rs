@@ -38,6 +38,10 @@ pub(super) fn run_list(args: ListArgs, global: &GlobalFlags) -> anyhow::Result<u
     // before reading source outside the workspace (MPI 2026-07-07).
     global.check_paths_contained(&cwd, [args.path.as_str()])?;
     let target = cwd.join(&args.path);
+    // Collapse `..` after a directory symlink before the read. The joined
+    // spelling is not the file Windows opens.
+    let target = crate::containment::path_for_io_entry(&target)
+        .map_err(|err| anyhow::anyhow!("failed to resolve path {}: {err}", args.path))?;
 
     let kind_filter = parse_kind_filter(&args.kind)?;
     let lang_hint = args.lang.as_deref().map(parse_lang_hint).transpose()?;
@@ -1207,6 +1211,62 @@ mod tests {
         )
         .unwrap();
         assert_eq!(code, exit::SUCCESS, "ast read must open the resolved file");
+    }
+
+    #[test]
+    fn list_dotdot_through_dir_symlink_reads_resolved_file() {
+        let sandbox = TempDir::new().unwrap();
+        let mut proj = sandbox.path().to_path_buf();
+        for name in ["d1", "d2", "d3", "d4", "d5", "d6"] {
+            proj.push(name);
+        }
+        proj.push("proj");
+        let nested = proj.join("a").join("b").join("c").join("d").join("e");
+        fs::create_dir_all(&nested).unwrap();
+        let link = proj.join("sub");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&nested, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&nested, &link).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+        if !linked {
+            return;
+        }
+        let mut rel = std::path::PathBuf::from("sub");
+        for _ in 0..5 {
+            rel.push("..");
+        }
+        rel.push("inside.rs");
+        let lexical = {
+            let mut out = std::path::PathBuf::new();
+            for component in proj.join(&rel).components() {
+                match component {
+                    std::path::Component::ParentDir => {
+                        out.pop();
+                    }
+                    std::path::Component::CurDir => {}
+                    other => out.push(other),
+                }
+            }
+            out
+        };
+        assert!(lexical.starts_with(sandbox.path()) && !lexical.starts_with(&proj));
+        assert!(!lexical.exists());
+        fs::write(proj.join("inside.rs"), "fn marker() {}\n").unwrap();
+        let mut global = GlobalFlags::test_with_cwd(&proj);
+        global.quiet = true;
+        let code = run_list(
+            ListArgs {
+                path: rel.to_string_lossy().replace('\\', "/"),
+                kind: None,
+                compact: false,
+                lang: Some("rust".into()),
+            },
+            &global,
+        )
+        .unwrap();
+        assert_eq!(code, exit::SUCCESS, "ast list must open the resolved file");
     }
 
     fn assert_search_timeout(result: anyhow::Result<u8>) {
