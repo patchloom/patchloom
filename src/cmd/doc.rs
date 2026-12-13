@@ -13,7 +13,7 @@ EXAMPLES:
   patchloom doc set config.yaml database.port 5433 --apply
   patchloom doc set d.json a 2 --if-exists --apply
   patchloom doc keys config.toml
-  patchloom doc merge config.json '{\"debug\": true}' --apply")]
+  patchloom doc merge config.json --value '{\"debug\": true}' --apply")]
 pub struct DocArgs {
     #[command(subcommand)]
     pub action: DocAction,

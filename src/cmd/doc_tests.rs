@@ -22,6 +22,62 @@ fn run_doc(action: DocAction, global: &GlobalFlags) -> anyhow::Result<u8> {
     )
 }
 
+#[test]
+fn doc_merge_help_example_parses() {
+    use clap::{CommandFactory, Parser};
+
+    let help = crate::cli::Cli::command()
+        .find_subcommand_mut("doc")
+        .expect("doc subcommand")
+        .render_help()
+        .to_string();
+    assert!(
+        help.contains("doc merge config.json --value"),
+        "merge help must pass the overlay with --value, got:\n{help}"
+    );
+
+    let cli = crate::cli::Cli::try_parse_from([
+        "patchloom",
+        "doc",
+        "merge",
+        "config.json",
+        "--value",
+        r#"{"debug": true}"#,
+        "--apply",
+    ])
+    .expect("merge --value example");
+    match cli.command {
+        crate::cmd::Command::Doc(args) => match args.action {
+            DocAction::Merge {
+                file,
+                value,
+                stdin,
+                selector,
+            } => {
+                assert_eq!(file, "config.json");
+                assert_eq!(value.as_deref(), Some(r#"{"debug": true}"#));
+                assert!(!stdin);
+                assert!(selector.is_none());
+            }
+            other => panic!("expected Merge, got {other:?}"),
+        },
+        other => panic!("expected Doc, got {other:?}"),
+    }
+
+    let positional = crate::cli::Cli::try_parse_from([
+        "patchloom",
+        "doc",
+        "merge",
+        "config.json",
+        r#"{"debug": true}"#,
+        "--apply",
+    ]);
+    assert!(
+        positional.is_err(),
+        "a positional overlay is not a merge argument"
+    );
+}
+
 mod basic {
     use super::*;
 
