@@ -245,11 +245,11 @@ These are the main entry points. If you are deciding between commands, start her
 <!-- ref:command:replace -->
 ## `replace`
 
-- **What it does:** Performs mechanical string replacement across one or many text files, with literal or regex matching. A directory walk skips binary and invalid UTF-8 files. Naming one explicit binary file fails with `error_kind: "binary"` (exit 1). Naming one explicit invalid UTF-8 file fails with `error_kind: "invalid_encoding"` (exit 1). Regex `^` and `$` use the same line ends as `search` (LF, CRLF, and a lone CR), including mid-file CR.
+- **What it does:** Performs mechanical string replacement across one or many text files, with literal or regex matching. A directory walk skips binary and invalid UTF-8 files. Naming one explicit binary file fails with `error_kind: "binary"` (exit 1). Naming one explicit invalid UTF-8 file fails with `error_kind: "invalid_encoding"` (exit 1). Regex `^` and `$` use the same line ends as `search` (LF, CRLF, and a lone CR), including mid-file CR. A path that contains `..` is opened at the resolved file even when the lexical spelling is absent.
 - **Use when:** You are doing a rename, version bump, boilerplate rewrite, or another string level change where plain text semantics are enough. For AI agents doing single-file replacements, native search_replace tools are typically faster; use patchloom `replace` inside `tx` plans when batching multiple file edits.
 - **Prefer instead:** Use `doc` for structured data, `md` for heading aware markdown, or `patch` when you already have a unified diff.
 - **Failure behavior:** Soft pattern miss exits `3` with `error_kind: "no_matches"`; `--unique` multi-match exits `5` with `ambiguous`. All-explicit-path-missing (or all-missing `--files-from` list) exits `1` with `not_found`. Empty `--files-from` (empty list file or empty stdin) exits `1` with `invalid_input` (not pattern miss; #1796). Validation failures and invalid regex patterns use `invalid_input`.
-- **Multi-path honesty:** Explicit multi-file lists report zero-match paths under `refused[]` with `reason: no_matches` while applying matches on other paths (#1792). Missing explicit paths soft-skip under `skipped[]` on CLI (partial apply); MCP `batch_replace` hard-fails missing paths and rolls back (#1793). Under `--json`/`--jsonl`, missing-path stderr lines are suppressed when paths are already in `skipped[]` (#1797).
+- **Multi-path honesty:** Explicit multi-file lists report zero-match paths under `refused[]` with `reason: no_matches` while applying matches on other paths (#1792). Missing explicit paths soft-skip under `skipped[]` on CLI (partial apply); MCP `batch_replace` hard-fails missing paths and rolls back (#1793). Under `--json`/`--jsonl`, missing-path stderr lines are suppressed when paths are already in `skipped[]` (#1797). `--fuzzy` and context replace of a `..` spelling update the resolved file and do not report that spelling as `no_matches` when the write happened.
 - **Related:** `search`, `tx`, `apply-fragment`
 
 <!-- ref:command:apply-fragment -->
@@ -346,6 +346,7 @@ These are the main entry points. If you are deciding between commands, start her
 
 - **What it does:** Runs multiple operations atomically, then optional format and validate steps.
 - **Use when:** Editing 3 or more files in one task. Batches N operations into 1 tool call, eliminating agent round-trips. Also provides atomicity, rollback, and format/validate lifecycle. For AI agents, this is the primary speed advantage: one call instead of N.
+- **Failure behavior:** A failed `..` resolve on doc, read, markdown, replace, search, or tidy uses the same `error_kind` as file create, delete, and rename for that OS error (`not_found` when the resolve itself is not found).
 - **JSON status:** Preview (default), `--diff`, and `--check` with pending changes report `status: "changes_detected"` and exit `2`. Applied success reports `status: "success"` and exit `0`. Do not treat `ok: true` alone as "applied."
 - **Prefer instead:** Use standalone commands when one direct operation is enough.
 - **Related:** [examples](https://github.com/patchloom/patchloom/tree/main/examples), `tx` fields, `tx` operations
@@ -369,7 +370,7 @@ These are the main entry points. If you are deciding between commands, start her
 <!-- ref:command:list-files -->
 ## `list-files`
 
-- **What it does:** Lists files under one or more roots using the same ignore, `--exclude`, and `--glob` rules as `search`. Caps results (`--max-results`, default 500) and reports `truncated` / `total_matched` when capped. `--max-depth` prunes the walk at each root. `--include-hidden` includes dotfiles (still never walks `.git` / `.patchloom`). `--json` / `--jsonl` emit the same report shape as MCP `list_files`.
+- **What it does:** Lists files under one or more roots using the same ignore, `--exclude`, and `--glob` rules as `search`. Caps results (`--max-results`, default 500) and reports `truncated` / `total_matched` when capped. `--max-depth` prunes the walk at each root. `--include-hidden` includes dotfiles (still never walks `.git` / `.patchloom`). `--json` / `--jsonl` emit the same report shape as MCP `list_files`. A root that contains `..` is the resolved directory: a directory symlink is followed before `..` is collapsed, matching `read` and `search`.
 - **Use when:** An agent needs a bounded directory inventory without a second filesystem MCP, or a human wants the same ignore-aware listing as MCP `list_files`.
 - **Failure behavior:** When every explicit root is missing, exit `1` with `error_kind: "not_found"`. Empty or whitespace-only paths, `--max-depth 0`, and an empty `--files-from` list exit `1` with `error_kind: "invalid_input"`. An empty list is not an empty directory.
 - **Related:** `search`, `status`
@@ -406,9 +407,9 @@ Patchloom can be used as a Rust library (disable default `cli` feature for small
 - **Notable flags:**
   - `--list` shows available backup sessions. `--json` emits `{ "items": [...], "warnings": [...] }` (each item still has `timestamp`, `project_root`, `file_count`, `entries`). `--jsonl` emits one session object per line, then a `type: warnings` trailer when listing warnings exist (no stderr).
   - `--session <timestamp>` targets a specific session (defaults to most recent).
-  - `--path <rel>` (repeatable) restores only those session files. An unknown path is `no_matches` and does not restore the rest. The session is kept (not removed) when `--path` is set.
+  - `--path <rel>` (repeatable) restores only those session files. An unknown path is `no_matches` and does not restore the rest. The session is kept (not removed) when `--path` is set. A path argument is matched after the same resolve used for the write: a relative path is joined to the session project, `..` is applied only after directory symlinks are followed, and the manifest still stores that resolved name.
   - `--apply` actually restores files (required for a real restore; omitted = preview only).
-- **Failure behavior:** No backup sessions (`--list` empty, or restore with no sessions) exits `3` (`NO_MATCHES`) with `error_kind: "no_matches"`. If session directories exist but none have a readable `manifest.json`, `--list` exits `1` with `error_kind: "invalid_input"` (not `no_matches`) and the warning text (including the path) in the error message.
+- **Failure behavior:** No backup sessions (`--list` empty, or restore with no sessions) exits `3` (`NO_MATCHES`) with `error_kind: "no_matches"`. If session directories exist but none have a readable `manifest.json`, `--list` exits `1` with `error_kind: "invalid_input"` (not `no_matches`) and the warning text (including the path) in the error message. A `--session` id that is not a directory under `.patchloom/backups/` (or a session directory in a marked external store) is not a session; undo reports `no_matches` and does not remove a project directory of that name.
 - **Agent trap:** Do not treat exit `2` from bare `undo` as a completed restore. Re-run with `--apply`.
 - **Prefer instead:** Use `git checkout` or `git stash` when working in a committed git repo.
 - **Related:** `tx`, `replace`, `tidy`
@@ -1045,7 +1046,7 @@ Use these when the change already exists as a unified diff.
 
 - **What it does:** Three-way merges a unified diff. Conflicts emit `<<<<<<< patchloom (ours)` / `=======` / `>>>>>>> patch (theirs)` markers.
 - **Use when:** Patch context is stale but you still want partial replay instead of regenerating the diff.
-- **Flags:** `--check` reports `clean`/`merged`/`conflict` per file. A 100% copy or an empty new file is exit 2 even when the bytes match the loaded text. Conflicts block `--apply` unless `--allow-conflicts`. Exit **8** (`CONFLICTS`) when conflicts remain.
+- **Flags:** `--check` reports `clean`/`merged`/`conflict` per file. A 100% copy or an empty new file is exit 2 even when the bytes match the loaded text. Conflicts block `--apply` unless `--allow-conflicts`. Exit **8** (`CONFLICTS`) when conflicts remain. A copy or rename whose source is missing is `not_found` and is not applied.
 
 ## `tidy` actions
 
@@ -1161,7 +1162,7 @@ Use these when newline and whitespace correctness is the main concern.
 <!-- ref:tx-field:expected_sha256 -->
 ### `expected_sha256`
 
-- **What it does:** Map of plan path to the sha256 hex of that file's text before the plan runs. The engine checks that pre-plan text before the op uses the file, including when an earlier op in the same plan already changed the pending body. `read` also returns `sha256` of the whole file, including when `lines` or `offset`/`limit` returns a slice. For `file.delete`, `file.rename`, and a patch path that uses entry mode, a symlink is hashed as the link text. The check does not open the target. `read` follows a symlink, so its `sha256` is the target text and does not match a delete or rename of the link.
+- **What it does:** Map of plan path to the sha256 hex of that file's text before the plan runs. The engine checks that pre-plan text before the op uses the file, including when an earlier op in the same plan already changed the pending body. When the plan path contains `..`, the hash is of the resolved file, and the map key stays that plan path. `read` also returns `sha256` of the whole file, including when `lines` or `offset`/`limit` returns a slice. For `file.delete`, `file.rename`, and a patch path that uses entry mode, a symlink is hashed as the link text. The check does not open the target. `read` follows a symlink, so its `sha256` is the target text and does not match a delete or rename of the link.
 - **Use when:** A write must apply only if the file is still the version that was read. Same idea as HTTP `If-Match` and a whole-file checksum on a line edit.
 - **Field value:** Object of path to 64 hex characters. Omitted skips the check.
 - **Failure behavior:** A mismatch or a missing file is `error_kind: stale` (exit 1) and nothing is written. A symlink mismatch on an entry-mode path reports the link-text hash. A hash that is not 64 hex characters is `invalid_input`.
@@ -1540,6 +1541,10 @@ The operations below are the building blocks inside `operations`.
 | Surgical undo one path | `backup::restore_path_from_session(root, ts, path)` (#1660) |
 | Post-Apply format/lint + optional revert | `run_post_write_validation` / `PostWriteHooks` (#1663); also `ReplaceOptions.post_write`, `WritePolicyOptions.post_write`, `AstRenameBatchOptions.post_write` (#1690). Revert uses the file parent as backup root even when hooks cwd differs |
 | Signature rewrite complete in one write | `ast_rewrite_signature` body-gap invariant (#1661) |
+
+### Backup store
+
+Sessions live in the store root (`<store>/<timestamp>`), and a pre-existing `.patchloom/backups` inside that store does not hide them.
 
 ### Shell command-position for embedders
 

@@ -431,18 +431,7 @@ pub(crate) fn filter_session_paths(
     let mut kept = Vec::new();
     for raw in wanted {
         let path = std::path::Path::new(raw);
-        let rel = if path.is_absolute() {
-            path.strip_prefix(backup_root).unwrap_or(path).to_path_buf()
-        } else {
-            path.to_path_buf()
-        };
-        let rel_str = rel.to_string_lossy();
-        let abs_str = backup_root.join(&rel).to_string_lossy().into_owned();
-        match session
-            .entries
-            .iter()
-            .find(|e| e.path == rel_str || e.path == abs_str || e.path == *raw)
-        {
+        match backup::find_manifest_entry(&session.entries, path, backup_root) {
             Some(entry) => {
                 if !kept
                     .iter()

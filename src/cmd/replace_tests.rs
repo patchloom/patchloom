@@ -88,6 +88,156 @@ fn replace_dotdot_through_dir_symlink_updates_resolved_file() {
     assert_eq!(fs::read_to_string(&lexical).unwrap(), "keep decoy\n");
 }
 
+/// Sandbox, five-deep directory symlink, and `sub` plus five `..` plus `final_name`.
+/// `None` when the process cannot create a directory symlink.
+fn try_dotdot_dir_symlink(
+    final_name: &str,
+) -> Option<(
+    TempDir,
+    std::path::PathBuf,
+    String,
+    std::path::PathBuf,
+    std::path::PathBuf,
+)> {
+    let sandbox = TempDir::new().unwrap();
+    let mut proj = sandbox.path().to_path_buf();
+    for name in ["d1", "d2", "d3", "d4", "d5", "d6"] {
+        proj.push(name);
+    }
+    proj.push("proj");
+    let nested = proj.join("a").join("b").join("c").join("d").join("e");
+    fs::create_dir_all(&nested).unwrap();
+    let link = proj.join("sub");
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&nested, &link).is_ok();
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_dir(&nested, &link).is_ok();
+    #[cfg(not(any(unix, windows)))]
+    let linked = false;
+    if !linked {
+        return None;
+    }
+    let mut rel = std::path::PathBuf::from("sub");
+    for _ in 0..5 {
+        rel.push("..");
+    }
+    rel.push(final_name);
+    let lexical = {
+        let mut out = std::path::PathBuf::new();
+        for component in proj.join(&rel).components() {
+            match component {
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                std::path::Component::CurDir => {}
+                other => out.push(other),
+            }
+        }
+        out
+    };
+    assert!(lexical.starts_with(sandbox.path()) && !lexical.starts_with(&proj));
+    let rel = rel.to_string_lossy().replace('\\', "/");
+    let resolved = proj.join(final_name);
+    Some((sandbox, proj, rel, lexical, resolved))
+}
+
+#[test]
+fn replace_dotdot_through_dir_symlink_updates_resolved_file_when_lexical_absent() {
+    let Some((_sandbox, proj, rel, lexical, inside)) = try_dotdot_dir_symlink("inside.txt") else {
+        return;
+    };
+    if let Some(parent) = lexical.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    assert!(!lexical.exists());
+    fs::write(&inside, "keep inside\n").unwrap();
+
+    let mut global = GlobalFlags::test_with_cwd(&proj);
+    let miss = run(make_args("not-in-file", "kept", vec![rel.clone()]), &global).unwrap();
+    assert_eq!(miss, exit::NO_MATCHES);
+    assert_eq!(fs::read_to_string(&inside).unwrap(), "keep inside\n");
+    assert!(!lexical.exists());
+
+    let preview = run(make_args("keep", "kept", vec![rel.clone()]), &global).unwrap();
+    assert_eq!(preview, exit::CHANGES_DETECTED);
+    assert_eq!(fs::read_to_string(&inside).unwrap(), "keep inside\n");
+    assert!(!lexical.exists());
+
+    global.apply = true;
+    let applied = run(make_args("keep", "kept", vec![rel]), &global).unwrap();
+    assert_eq!(applied, exit::SUCCESS);
+    assert_eq!(fs::read_to_string(&inside).unwrap(), "kept inside\n");
+    assert!(!lexical.exists());
+}
+
+#[test]
+fn fuzzy_dotdot_through_dir_symlink_does_not_refuse_resolved_write() {
+    let Some((_sandbox, proj, rel, lexical, inside)) = try_dotdot_dir_symlink("inside.txt") else {
+        return;
+    };
+    if let Some(parent) = lexical.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(&lexical, "keep decoy\n").unwrap();
+    fs::write(&inside, "keep inside\n").unwrap();
+
+    let mut args = make_args("keep", "kept", vec![rel.clone()]);
+    args.fuzzy = true;
+    let mut global = GlobalFlags::test_with_cwd(&proj);
+    global.apply = true;
+    let code = run(args, &global).unwrap();
+    assert_eq!(code, exit::SUCCESS);
+    assert_eq!(fs::read_to_string(&inside).unwrap(), "kept inside\n");
+    assert_eq!(fs::read_to_string(&lexical).unwrap(), "keep decoy\n");
+
+    let collect_args = make_args("keep", "kept", vec![rel.clone()]);
+    let file_paths = crate::files::collect_file_paths_opts_with_list(
+        &collect_args.paths,
+        &global,
+        false,
+        Some(&proj),
+        None,
+        None,
+    )
+    .unwrap();
+    let resolved = crate::containment::path_for_io_entry(&proj.join(&rel))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let collected = file_paths
+        .iter()
+        .find(|path| path.to_string_lossy() != resolved)
+        .unwrap_or_else(|| {
+            panic!(
+                "fixture must keep an unresolved collected path distinct from {resolved}, got {file_paths:?}"
+            )
+        });
+    assert_ne!(collected.to_string_lossy().as_ref(), resolved);
+    let matched = vec![FileReplacement {
+        path: resolved,
+        display_path: "inside.txt".to_string(),
+        original: "keep inside\n".to_string(),
+        replaced: "kept inside\n".to_string(),
+        match_count: 1,
+        match_mode: None,
+        match_score: None,
+        matched_text: None,
+    }];
+    let refused =
+        exact_zero_match_refused_from_paths(&collect_args, &global, &proj, &file_paths, &matched);
+    let spelling = rel.replace('\\', "/");
+    if let Some(rows) = refused {
+        let shown = rows
+            .iter()
+            .map(|row| row.path.replace('\\', "/"))
+            .collect::<Vec<_>>();
+        assert!(
+            !shown.iter().any(|path| path.contains(&spelling)),
+            "refused listed the written spelling: {shown:?}"
+        );
+    }
+}
+
 mod basic {
     use super::*;
 

@@ -148,7 +148,21 @@ pub fn execute_plan_direct(
     #[cfg(feature = "ast")]
     let verify_before = if let Some(ref checks) = plan.verify {
         if !checks.is_empty() {
-            let affected = verify::scan_paths_for_checks(&plan, &effective_cwd, checks);
+            let affected = match verify::scan_paths_for_checks(&plan, &effective_cwd, checks) {
+                Ok(paths) => paths,
+                Err(e) => {
+                    let suggested = crate::exit::suggested_op_from_error(&e);
+                    if let Some((kind, _)) = crate::exit::classify_typed_error(&e) {
+                        return Ok(build_error_output_with_suggested_op(
+                            kind,
+                            &e.to_string(),
+                            None,
+                            suggested,
+                        ));
+                    }
+                    return Err(e);
+                }
+            };
             let mut snaps = Vec::new();
             for check in checks {
                 let snap = match verify::snapshot_symbols(&affected, check) {
@@ -215,7 +229,21 @@ pub fn execute_plan_direct(
     #[cfg(feature = "ast")]
     if !verify_before.is_empty() {
         let checks: Vec<_> = verify_before.iter().map(|(c, _)| c.clone()).collect();
-        let affected = verify::scan_paths_for_checks(&plan, &effective_cwd, &checks);
+        let affected = match verify::scan_paths_for_checks(&plan, &effective_cwd, &checks) {
+            Ok(paths) => paths,
+            Err(e) => {
+                let suggested = crate::exit::suggested_op_from_error(&e);
+                if let Some((kind, _)) = crate::exit::classify_typed_error(&e) {
+                    return Ok(build_error_output_with_suggested_op(
+                        kind,
+                        &e.to_string(),
+                        None,
+                        suggested,
+                    ));
+                }
+                return Err(e);
+            }
+        };
         let mut messages = Vec::new();
         let mut any_failed = false;
         for (check, before_snap) in &verify_before {

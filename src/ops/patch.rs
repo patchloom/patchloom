@@ -141,6 +141,12 @@ pub(crate) fn dest_clobber_msg(
 }
 
 impl PatchFile {
+    /// `copy from` / `rename from` name a file that must already exist.
+    /// `is_creation` on a pure copy is the destination, not the source.
+    pub(crate) fn requires_existing_source(&self) -> bool {
+        self.copy_from.is_some() || self.rename_from.is_some()
+    }
+
     pub(crate) fn dest_clobber_msg(&self, dest_exists: bool) -> Option<String> {
         dest_clobber_msg(
             &self.path,
@@ -1353,6 +1359,16 @@ where
                 Err(e)
                     if pure_rename
                         && (crate::exit::is_binary(&e) || crate::exit::is_invalid_encoding(&e)) =>
+                {
+                    String::new()
+                }
+                // Merge treats a missing dest as empty. Copy and rename
+                // sources are not dests: a missing source stays not_found.
+                Err(e)
+                    if options.on_stale == OnStale::Merge
+                        && !pf.requires_existing_source()
+                        && crate::exit::classify_typed_error(&e)
+                            .is_some_and(|(k, _)| k == "not_found") =>
                 {
                     String::new()
                 }

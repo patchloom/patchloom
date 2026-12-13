@@ -418,6 +418,16 @@ pub(crate) fn path_err(path: &str) -> impl FnOnce(anyhow::Error) -> anyhow::Erro
     }
 }
 
+/// `path_for_io_entry` with the plan path still in the message.
+///
+/// The IO error stays in the chain so `not_found` matches file create, delete,
+/// and rename. A fresh `anyhow::anyhow!` string would drop that kind.
+pub(crate) fn resolve_io_entry(path: &Path, display: &str) -> anyhow::Result<PathBuf> {
+    crate::containment::path_for_io_entry(path).map_err(|err| {
+        path_err(&format!("failed to resolve path {display}"))(anyhow::Error::new(err))
+    })
+}
+
 /// Load a structured document from the cache (or parse from pending buffer)
 /// and return a mutable reference to the parsed JSON value. Serialization is
 /// deferred until the cache is flushed.
@@ -435,8 +445,7 @@ pub(crate) fn get_doc_root<'a>(
     let file_path = cwd.join(path);
     // Collapse `..` after a directory symlink before the read. A lexical
     // decoy must not be parsed and then written onto the resolved file.
-    let file_path = crate::containment::path_for_io_entry(&file_path)
-        .map_err(|err| anyhow::anyhow!("failed to resolve path {path}: {err}"))?;
+    let file_path = resolve_io_entry(&file_path, path)?;
 
     if !doc_cache.contains_key(&file_path) {
         let content =
@@ -607,8 +616,7 @@ pub(crate) fn execute_read_op(
 ) -> anyhow::Result<()> {
     let file_path = tx.cwd.join(path);
     // Collapse `..` after a directory symlink before the read.
-    let file_path = crate::containment::path_for_io_entry(&file_path)
-        .map_err(|err| anyhow::anyhow!("failed to resolve path {path}: {err}"))?;
+    let file_path = resolve_io_entry(&file_path, path)?;
     // Ensure file is loaded into pending (mutable borrow), then release it.
     read_file_content(tx.pending, tx.existed_before, &file_path)?;
     // Re-borrow immutably to avoid cloning the entire file content.
@@ -680,9 +688,9 @@ pub(crate) fn execute_doc_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::Re
         };
         let file_path = tx.cwd.join(path);
         // Collapse `..` after a directory symlink before the exists check.
-        // The joined spelling is not the file Windows opens.
-        let file_path = crate::containment::path_for_io_entry(&file_path)
-            .map_err(|err| anyhow::anyhow!("failed to resolve path {path}: {err}"))?;
+        // The joined spelling is not the file Windows opens. A failed resolve
+        // is hard even when if_exists would skip a missing leaf.
+        let file_path = resolve_io_entry(&file_path, path)?;
         if !tx.path_present_for_if_exists(&file_path) {
             return Ok(());
         }
@@ -692,7 +700,15 @@ pub(crate) fn execute_doc_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::Re
         .ok_or_else(|| anyhow::anyhow!("execute_doc_op called with non-doc operation"))?;
     let root = match get_doc_root(tx.pending, tx.existed_before, tx.doc_cache, path, tx.cwd) {
         Ok(root) => root,
-        Err(e) if if_exists_set && crate::exit::is_io_not_found(&e) => return Ok(()),
+        // Soft-skip a missing leaf after resolve. A resolver NotFound stays
+        // hard: get_doc_root's message says `failed to resolve path`.
+        Err(e)
+            if if_exists_set
+                && crate::exit::is_io_not_found(&e)
+                && !e.to_string().contains("failed to resolve path") =>
+        {
+            return Ok(());
+        }
         // get_doc_root already prefixes the path. A second path_err repeats it.
         Err(e) => return Err(e),
     };
@@ -889,10 +905,11 @@ fn read_text_bytes(abs: &Path, rel: &str) -> anyhow::Result<Option<Vec<u8>>> {
 
 /// Hash-check one relative path against its pre-plan text.
 ///
-/// No map, or no entry for `rel`, is a skip. A path already staged in
-/// `pending` is checked from the original slot (the bytes loaded from
-/// disk), not the body later ops have written. A second edit of the same
-/// file must not look stale (#2632).
+/// No map, or no entry for `rel`, is a skip. `abs` is
+/// `path_for_io_entry(cwd.join(rel))`. A `..` spelling hashes that file and
+/// looks up pending under it. A spelling with no `..` stays the joined path
+/// so a second plain-name edit still hits the original slot (#2632). The map
+/// key remains `rel`.
 ///
 /// `entry` is the delete/rename containment mode. A symlink is hashed as
 /// the link text. The target is not opened, and a mismatch reports that
@@ -915,7 +932,7 @@ pub(crate) fn enforce_expected_sha256(
         }
         .into());
     }
-    let abs = tx.cwd.join(rel);
+    let abs = resolve_io_entry(&tx.cwd.join(rel), rel)?;
     let got = if entry {
         match entry_hash_source(&abs)? {
             EntryHash::Link(bytes) => Some(bytes),

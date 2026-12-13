@@ -2,4 +2,4 @@
 //!
 //! Collector lives in [`crate::cmd::list_files`] so CLI compiles without `mcp`.
 
-pub(crate) use crate::cmd::list_files::collect_list_files;
+pub(crate) use crate::cmd::list_files::{collect_list_files, resolve_list_roots};

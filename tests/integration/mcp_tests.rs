@@ -1,6 +1,78 @@
 use super::*;
 
 #[test]
+fn test_mcp_setup_host_mcp_json_keys() {
+    let doc = fs::read_to_string(repo_root().join("docs/getting-started/mcp-setup.md")).unwrap();
+    let samples = [
+        (
+            "### VS Code (.vscode/mcp.json)",
+            "### Cursor (.cursor/mcp.json)",
+            "servers",
+            "mcpServers",
+        ),
+        (
+            "### Cursor (.cursor/mcp.json)",
+            "### Generic stdio MCP",
+            "mcpServers",
+            "servers",
+        ),
+        (
+            "#### Cursor (",
+            "#### Claude Desktop",
+            "mcpServers",
+            "servers",
+        ),
+    ];
+    for (start, end, required, forbidden) in samples {
+        let at = doc
+            .find(start)
+            .unwrap_or_else(|| panic!("missing start heading: {start}"));
+        let rest = &doc[at..];
+        let end_at = rest
+            .find(end)
+            .unwrap_or_else(|| panic!("missing end heading {end} after {start}"));
+        let slice = &rest[..end_at];
+        assert!(
+            slice.contains("```json\n"),
+            "json fence missing between {start} and {end}"
+        );
+        let body = super::extract_markdown_code_block_after(slice, start, "json");
+        let value: serde_json::Value = serde_json::from_str(&body)
+            .unwrap_or_else(|err| panic!("invalid json between {start} and {end}: {err}"));
+        let obj = value
+            .as_object()
+            .unwrap_or_else(|| panic!("sample between {start} and {end} is not an object"));
+        assert_eq!(obj.len(), 1, "one top-level key between {start} and {end}");
+        assert!(obj.contains_key(required), "{start} must use {required}");
+        assert!(
+            !obj.contains_key(forbidden),
+            "{start} must not use {forbidden}"
+        );
+        let server = obj
+            .get(required)
+            .and_then(|entry| entry.get("patchloom"))
+            .unwrap_or_else(|| panic!("{start} missing patchloom under {required}"));
+        assert_eq!(
+            server.get("command").and_then(|v| v.as_str()),
+            Some("patchloom")
+        );
+        assert_eq!(
+            server
+                .get("args")
+                .and_then(|args| args.get(0))
+                .and_then(|arg| arg.as_str()),
+            Some("mcp-server")
+        );
+        assert_eq!(
+            server
+                .pointer("/env/PATCHLOOM_MCP_SURFACE")
+                .and_then(|v| v.as_str()),
+            Some("core")
+        );
+    }
+}
+
+#[test]
 fn test_mcp_setup_documents_search_files_modes() {
     let doc = fs::read_to_string(repo_root().join("docs/getting-started/mcp-setup.md")).unwrap();
     assert!(doc.contains("literal, case-insensitive, count, file-only (`files_with_matches` / `files_without_match`), multiline, invert-match, and assert-count modes"));

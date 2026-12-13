@@ -155,7 +155,7 @@ Create `.cursor/mcp.json` in your workspace root:
 
 ```json
 {
-  "servers": {
+  "mcpServers": {
     "patchloom": {
       "command": "patchloom",
       "args": ["mcp-server"],
