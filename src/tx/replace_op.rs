@@ -253,8 +253,7 @@ pub(crate) fn execute_replace_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow
         let file_path = tx.cwd.join(p);
         // Collapse `..` after a directory symlink before the read. A lexical
         // decoy must not be edited and then written onto the resolved file.
-        let file_path = crate::containment::path_for_io_entry(&file_path)
-            .map_err(|err| anyhow::anyhow!("failed to resolve path {p}: {err}"))?;
+        let file_path = super::execute::resolve_io_entry(&file_path, p)?;
         tx.refuse_soft_non_text(&file_path, p)?;
         // Strict load via read_file_content (#1894); sole binary / invalid UTF-8
         // fail closed. Soft if_exists still soft-skips missing paths.

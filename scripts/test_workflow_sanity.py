@@ -17,6 +17,102 @@ def fail(msg: str) -> int:
     return 1
 
 
+def check_republish_empty_version_tag(path: Path) -> str | None:
+    text = path.read_text(encoding="utf-8")
+    name = path.name
+    marker = 'if [ -n "${INPUT_VERSION}" ]; then'
+    if text.count(marker) != 1:
+        return f"{name}: explicit version branch must occur once"
+    start = text.find(marker)
+    else_at = text.find("\n          else\n", start)
+    if else_at < 0:
+        return f"{name}: missing else after the explicit version branch"
+    explicit = text[start:else_at]
+    needles = (
+        'version="${INPUT_VERSION#v}"',
+        'version="${version#patchloom-v}"',
+        'tag="patchloom-v${version}"',
+    )
+    positions = [explicit.find(needle) for needle in needles]
+    if any(pos < 0 for pos in positions) or positions != sorted(positions):
+        return f"{name}: explicit version must strip v, then patchloom-v, then set the tag"
+    if "gh release view" in explicit:
+        return f"{name}: explicit version must not call gh release view"
+    assign = (
+        "tag=$(gh release view --repo patchloom/patchloom --json tagName --jq .tagName)"
+    )
+    if text.count(assign) != 1:
+        return f"{name}: empty version must read gh JSON field tagName"
+    if "--jq .tag_name" in text or "-q .tag_name" in text:
+        return f"{name}: empty version must not select .tag_name"
+    assign_at = text.find(assign)
+    guard = 'if [ -z "${tag}" ] || [ "${tag}" = "null" ]; then'
+    guard_at = text.find(guard, assign_at)
+    exit_at = text.find("exit 1", guard_at if guard_at >= 0 else assign_at)
+    strip_at = text.find('version="${tag#patchloom-v}"', assign_at)
+    download_at = text.find('gh release download "${tag}"', assign_at)
+    if not (0 <= assign_at < guard_at < exit_at < strip_at < download_at):
+        return (
+            f"{name}: empty or null tagName must exit 1 before "
+            "GITHUB_OUTPUT and gh release download"
+        )
+    on_block = text.split("jobs:", 1)[0]
+    if "tagName" not in on_block:
+        return f"{name}: version input description must name tagName"
+    return None
+
+
+def check_codeql_gate(security: str) -> str | None:
+    match = re.search(r"(?ms)^  codeql-gate:.*?(?=^  [A-Za-z0-9_-]+:|\Z)", security)
+    if not match:
+        return "could not isolate the codeql-gate job"
+    job = match.group(0)
+    cond = (
+        '[ "$RESULT" = "failure" ] || [ "$RESULT" = "cancelled" ] '
+        '|| [ "$RESULT" = "abandoned" ]'
+    )
+    if cond not in job:
+        return "codeql-gate must exit 1 when the scan fails, is cancelled, or is abandoned"
+    if '"$RESULT" = "skipped"' in job:
+        return "codeql-gate must not fail a skipped scan"
+    return None
+
+
+def check_mcp_publisher_pin(registry: str) -> str | None:
+    if "releases/latest" in registry:
+        return "publish-mcp-registry.yml must not use releases/latest"
+    if "v1.8.26" in registry or "0236fbded8db89b856ac1497158895350e29343e57d6106647ee30cd570af2e6" in registry:
+        return "publish-mcp-registry.yml must not pin mcp-publisher v1.8.26"
+    step_match = re.search(
+        r"(?ms)^      - name: Install mcp-publisher\n.*?(?=^      - name: |\Z)",
+        registry,
+    )
+    if not step_match:
+        return "could not isolate Install mcp-publisher"
+    step = step_match.group(0)
+    required = (
+        "releases/download/v1.8.27/",
+        "mcp-publisher_linux_amd64.tar.gz",
+        "a3cf5c66cc4c3fedaff7734482a6b3d043c8a420c5fa2726768e5c6d71fdd48b",
+        "sha256sum -c",
+    )
+    for needle in required:
+        if needle not in step:
+            return f"Install mcp-publisher must include {needle}"
+    sha_at = step.find("sha256sum -c")
+    # The asset name contains ".tar.gz" before the checksum. The extract
+    # command is what must follow sha256sum.
+    tar_at = step.find("tar -xzf")
+    help_at = step.find("./mcp-publisher")
+    if not (0 <= sha_at < tar_at and sha_at < help_at):
+        return "Install mcp-publisher must run sha256sum -c before tar and ./mcp-publisher"
+    banned = ("releases/latest", "uname", "$(", "| tar", "continue-on-error", "|| true")
+    for needle in banned:
+        if needle in step:
+            return f"Install mcp-publisher must not contain {needle}"
+    return None
+
+
 def main() -> int:
     ci = CI.read_text(encoding="utf-8")
     makefile = MAKEFILE.read_text(encoding="utf-8")
@@ -111,7 +207,24 @@ def main() -> int:
         return fail(
             "setup-rust save-if must include merge_group so queue builds seed the cache (#2433)"
         )
-    print("ok: workflow-sanity job, path filter, pinned linters, and lock target")
+    security = (ROOT / ".github" / "workflows" / "security.yml").read_text(encoding="utf-8")
+    codeql_err = check_codeql_gate(security)
+    if codeql_err:
+        return fail(codeql_err)
+    for name in ("publish-chocolatey.yml", "publish-scoop.yml"):
+        republish_err = check_republish_empty_version_tag(ROOT / ".github" / "workflows" / name)
+        if republish_err:
+            return fail(republish_err)
+    registry = (ROOT / ".github" / "workflows" / "publish-mcp-registry.yml").read_text(
+        encoding="utf-8"
+    )
+    publisher_err = check_mcp_publisher_pin(registry)
+    if publisher_err:
+        return fail(publisher_err)
+    print(
+        "ok: workflow-sanity job, path filter, pinned linters, "
+        "republish tagName, codeql-gate abandoned, and mcp-publisher pin"
+    )
     return 0
 
 

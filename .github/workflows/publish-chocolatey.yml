@@ -8,7 +8,7 @@ on:
       version:
         description: >
           Semver without tag prefix (e.g. 0.13.0). Leave empty to use the
-          latest GitHub Release tag (strip patchloom-v / v prefix).
+          latest GitHub Release tagName (strip patchloom-v / v prefix).
         required: false
         type: string
         default: ""
@@ -54,7 +54,12 @@ jobs:
             version="${version#patchloom-v}"
             tag="patchloom-v${version}"
           else
-            tag=$(gh release view --repo patchloom/patchloom --json tagName --jq .tag_name)
+            # Empty version reads the gh JSON field tagName; .tag_name is empty and must not be selected.
+            tag=$(gh release view --repo patchloom/patchloom --json tagName --jq .tagName)
+            if [ -z "${tag}" ] || [ "${tag}" = "null" ]; then
+              echo "Could not resolve the latest GitHub Release tagName" >&2
+              exit 1
+            fi
             version="${tag#patchloom-v}"
             version="${version#v}"
           fi

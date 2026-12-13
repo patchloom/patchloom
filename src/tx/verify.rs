@@ -46,11 +46,18 @@ fn is_glob_pattern(s: &str) -> bool {
 /// 1. Literal file path: include directly.
 /// 2. Directory path: scan for source files (when `ast` + `cli` features).
 /// 3. Glob pattern (contains `*`, `?`, `[`): expand against `cwd`.
-pub(crate) fn affected_file_paths(plan: &crate::plan::Plan, cwd: &Path) -> Vec<PathBuf> {
+pub(crate) fn affected_file_paths(
+    plan: &crate::plan::Plan,
+    cwd: &Path,
+) -> anyhow::Result<Vec<PathBuf>> {
     let mut paths = HashSet::new();
     for op in &plan.operations {
         for p in op.declared_paths() {
-            let full = cwd.join(&p);
+            let joined = cwd.join(&p);
+            // Pending and the hash check key the resolved path. A `..` join
+            // misses that key, so symbol count would read pre-plan disk.
+            let full = crate::containment::path_for_io_entry(&joined)
+                .map_err(|err| anyhow::anyhow!("failed to resolve path {p}: {err}"))?;
             if full.is_file() {
                 paths.insert(full);
             } else if !full.exists() && !is_glob_pattern(&p) {
@@ -89,7 +96,7 @@ pub(crate) fn affected_file_paths(plan: &crate::plan::Plan, cwd: &Path) -> Vec<P
             }
         }
     }
-    paths.into_iter().collect()
+    Ok(paths.into_iter().collect())
 }
 
 /// Paths to snapshot for a set of verify checks.
@@ -103,7 +110,7 @@ pub(crate) fn scan_paths_for_checks(
     plan: &crate::plan::Plan,
     cwd: &Path,
     checks: &[VerifyCheck],
-) -> Vec<PathBuf> {
+) -> anyhow::Result<Vec<PathBuf>> {
     let needs_project = checks.iter().any(|c| {
         matches!(
             c,
@@ -113,7 +120,7 @@ pub(crate) fn scan_paths_for_checks(
     });
     // `mut` needed when `cli` extends the set for unique_names/no_orphans.
     #[allow(unused_mut)]
-    let mut paths: HashSet<PathBuf> = affected_file_paths(plan, cwd).into_iter().collect();
+    let mut paths: HashSet<PathBuf> = affected_file_paths(plan, cwd)?.into_iter().collect();
     if needs_project {
         #[cfg(feature = "cli")]
         if let Ok(files) =
@@ -122,7 +129,7 @@ pub(crate) fn scan_paths_for_checks(
             paths.extend(files);
         }
     }
-    paths.into_iter().collect()
+    Ok(paths.into_iter().collect())
 }
 
 /// Flatten a symbol tree into a single list, recursing into children.
@@ -643,7 +650,7 @@ mod tests {
             expected_sha256: None,
         };
 
-        let affected = affected_file_paths(&plan, dir.path());
+        let affected = affected_file_paths(&plan, dir.path()).unwrap();
         let names: Vec<String> = affected
             .iter()
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
@@ -684,7 +691,7 @@ mod tests {
         std::fs::create_dir_all(&git_obj).unwrap();
         std::fs::write(git_obj.join("hidden.rs"), "fn hidden() {}\n").unwrap();
 
-        let affected = affected_file_paths(&replace_glob_plan("**/*.rs"), dir.path());
+        let affected = affected_file_paths(&replace_glob_plan("**/*.rs"), dir.path()).unwrap();
         let names: Vec<String> = affected
             .iter()
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
@@ -734,7 +741,7 @@ mod tests {
             return;
         }
 
-        let affected = affected_file_paths(&replace_glob_plan("**/*.rs"), dir.path());
+        let affected = affected_file_paths(&replace_glob_plan("**/*.rs"), dir.path()).unwrap();
         assert!(
             affected
                 .iter()
@@ -779,7 +786,7 @@ mod tests {
             agent_preset: false,
             expected_sha256: None,
         };
-        let affected = affected_file_paths(&plan, dir.path());
+        let affected = affected_file_paths(&plan, dir.path()).unwrap();
         let names: Vec<String> = affected
             .iter()
             .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
@@ -794,9 +801,111 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "ast")]
+    #[test]
+    fn dotdot_symbol_count_sees_resolved_pending() {
+        use std::path::Component;
+
+        let sandbox = tempfile::TempDir::new().unwrap();
+        let mut proj = sandbox.path().to_path_buf();
+        for part in ["d1", "d2", "d3", "d4", "d5", "d6"] {
+            proj.push(part);
+        }
+        proj.push("proj");
+        let nested = proj.join("a").join("b").join("c").join("d").join("e");
+        std::fs::create_dir_all(&nested).unwrap();
+        let link = proj.join("sub");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&nested, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&nested, &link).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+        if !linked {
+            eprintln!("skip dir symlink test: could not create sub");
+            return;
+        }
+        let mut rel_buf = std::path::PathBuf::from("sub");
+        for _ in 0..5 {
+            rel_buf.push("..");
+        }
+        rel_buf.push("inside.rs");
+        let rel = rel_buf.to_string_lossy().replace('\\', "/");
+        let lexical = {
+            let mut out = std::path::PathBuf::new();
+            for component in proj.join(&rel).components() {
+                match component {
+                    Component::ParentDir => {
+                        out.pop();
+                    }
+                    Component::CurDir => {}
+                    other => out.push(other),
+                }
+            }
+            out
+        };
+        assert!(lexical.starts_with(sandbox.path()) && !lexical.starts_with(&proj));
+        if let Some(parent) = lexical.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&lexical, "fn decoy() {}\n").unwrap();
+        let inside = proj.join("inside.rs");
+        std::fs::write(&inside, "fn kept() {}\n").unwrap();
+        let plan = crate::plan::Plan {
+            version: crate::plan::SCHEMA_VERSION,
+            cwd: None,
+            operations: vec![crate::plan::Operation::Replace {
+                glob: None,
+                path: Some(rel),
+                regex: false,
+                old: "fn kept() {}\n".into(),
+                new_text: Some("fn kept() {}\nfn extra() {}\n".into()),
+                nth: None,
+                insert_before: None,
+                insert_after: None,
+                case_insensitive: false,
+                multiline: false,
+                if_exists: false,
+                whole_line: false,
+                range: None,
+                word_boundary: false,
+                before_context: None,
+                after_context: None,
+                unique: false,
+                require_change: true,
+                command_position: false,
+                fuzzy: false,
+                min_fuzzy_score: None,
+                allow_absent_old: false,
+            }],
+            write_policy: None,
+            strict: None,
+            format: None,
+            validate: None,
+            verify: Some(vec![crate::plan::VerifyCheck::SymbolCount {
+                kind: "function".into(),
+                attr: None,
+            }]),
+            for_each: None,
+            agent_preset: false,
+            expected_sha256: None,
+        };
+        let report = crate::tx::execute_plan_direct(plan, &proj, None).expect("plan report");
+        assert_eq!(
+            report.error_kind.as_deref(),
+            Some("verification_failed"),
+            "{report:?}"
+        );
+        assert!(!report.ok, "{report:?}");
+        assert_eq!(std::fs::read_to_string(&inside).unwrap(), "fn kept() {}\n");
+        assert_eq!(
+            std::fs::read_to_string(&lexical).unwrap(),
+            "fn decoy() {}\n"
+        );
+    }
+
     /// Lossless FileRename must not fail symbol-count verify (#2474).
     #[test]
-    #[cfg(feature = "ast")]
     fn lossless_rename_passes_function_verify() {
         use tempfile::TempDir;
 

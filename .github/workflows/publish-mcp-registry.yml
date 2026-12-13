@@ -159,14 +159,19 @@ jobs:
           jq '{name, version, description, packages: [.packages[] | {registryType, identifier, version}]}' server.json
 
       - name: Install mcp-publisher
+        shell: bash
         run: |
           set -euo pipefail
-          # Pin to a release artifact; update when mcp-publisher cuts a new major.
-          curl -fsSL \
-            "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/').tar.gz" \
-            | tar xz mcp-publisher
+          # Pin mcp-publisher v1.8.27 linux amd64; update the tag and SHA256 together.
+          archive="mcp-publisher_linux_amd64.tar.gz"
+          sha="a3cf5c66cc4c3fedaff7734482a6b3d043c8a420c5fa2726768e5c6d71fdd48b"
+          curl --proto '=https' --tlsv1.2 -fsSL \
+            -o "/tmp/${archive}" \
+            "https://github.com/modelcontextprotocol/registry/releases/download/v1.8.27/${archive}"
+          echo "${sha}  /tmp/${archive}" | sha256sum -c -
+          tar -xzf "/tmp/${archive}" mcp-publisher
           ./mcp-publisher --help >/dev/null
-          echo "mcp-publisher installed"
+          echo "mcp-publisher v1.8.27 installed"
 
       - name: Authenticate (GitHub OIDC)
         run: ./mcp-publisher login github-oidc

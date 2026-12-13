@@ -209,6 +209,10 @@ fn ast_rename_single_file(
     }
 }
 
+fn stage_path(tx: &TxState<'_>, rel: &str) -> anyhow::Result<PathBuf> {
+    super::execute::resolve_io_entry(&tx.cwd.join(rel), rel)
+}
+
 /// Execute an AST operation within a transaction.
 pub(crate) fn execute_ast_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::Result<usize> {
     match op {
@@ -218,7 +222,7 @@ pub(crate) fn execute_ast_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::Re
             new,
             lang,
         } => {
-            let abs = tx.cwd.join(path);
+            let abs = stage_path(tx, path)?;
 
             // Directory support (#1287): expand to individual files.
             if abs.is_dir() {
@@ -271,7 +275,7 @@ pub(crate) fn execute_ast_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::Re
             regex,
             lang,
         } => {
-            let abs = tx.cwd.join(path);
+            let abs = stage_path(tx, path)?;
             let content = read_file_content(tx.pending, tx.existed_before, &abs)?.to_string();
             let lang_val = resolve_op_lang(lang.as_deref(), &abs)?;
             let symbols = tx.extract_symbols_cached(&abs, &content, lang_val)?;
@@ -303,7 +307,7 @@ pub(crate) fn execute_ast_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::Re
             content,
             lang,
         } => {
-            let abs = tx.cwd.join(path);
+            let abs = stage_path(tx, path)?;
             let file_content = read_file_content(tx.pending, tx.existed_before, &abs)?.to_string();
             let lang_val = resolve_op_lang(lang.as_deref(), &abs)?;
             let symbols = tx.extract_symbols_cached(&abs, &file_content, lang_val)?;
@@ -330,7 +334,7 @@ pub(crate) fn execute_ast_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::Re
         }
 
         Operation::AstDeleteSymbol { path, symbol, lang } => {
-            let abs = tx.cwd.join(path);
+            let abs = stage_path(tx, path)?;
             let file_content = read_file_content(tx.pending, tx.existed_before, &abs)?.to_string();
             let lang_val = resolve_op_lang(lang.as_deref(), &abs)?;
             let symbols = tx.extract_symbols_cached(&abs, &file_content, lang_val)?;
@@ -364,7 +368,7 @@ pub(crate) fn execute_ast_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::Re
             return_type,
             lang,
         } => {
-            let abs = tx.cwd.join(path);
+            let abs = stage_path(tx, path)?;
             let content = read_file_content(tx.pending, tx.existed_before, &abs)?.to_string();
             let lang_val = resolve_op_lang(lang.as_deref(), &abs)?;
             let has_structured =
@@ -442,7 +446,7 @@ pub(crate) fn execute_ast_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::Re
             position,
             lang,
         } => {
-            let abs = tx.cwd.join(path);
+            let abs = stage_path(tx, path)?;
             let file_content = read_file_content(tx.pending, tx.existed_before, &abs)?.to_string();
             let lang_val = resolve_op_lang(lang.as_deref(), &abs)?;
             let pos = match position.as_deref() {
@@ -478,7 +482,7 @@ pub(crate) fn execute_ast_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::Re
             preamble,
             lang,
         } => {
-            let abs = tx.cwd.join(path);
+            let abs = stage_path(tx, path)?;
             let file_content = read_file_content(tx.pending, tx.existed_before, &abs)?.to_string();
             let lang_val = resolve_op_lang(lang.as_deref(), &abs)?;
             let symbols = tx.extract_symbols_cached(&abs, &file_content, lang_val)?;
@@ -502,7 +506,7 @@ pub(crate) fn execute_ast_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::Re
             dedupe,
             lang,
         } => {
-            let abs = tx.cwd.join(path);
+            let abs = stage_path(tx, path)?;
             let mut file_content =
                 read_file_content(tx.pending, tx.existed_before, &abs)?.to_string();
             let lang_val = resolve_op_lang(lang.as_deref(), &abs)?;
@@ -537,7 +541,7 @@ pub(crate) fn execute_ast_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::Re
             order,
             lang,
         } => {
-            let abs = tx.cwd.join(path);
+            let abs = stage_path(tx, path)?;
             let file_content = read_file_content(tx.pending, tx.existed_before, &abs)?.to_string();
             let lang_val = resolve_op_lang(lang.as_deref(), &abs)?;
             let strategy = crate::ast::reorder::parse_strategy(order)?;
@@ -563,7 +567,7 @@ pub(crate) fn execute_ast_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::Re
             position,
             lang,
         } => {
-            let abs = tx.cwd.join(path);
+            let abs = stage_path(tx, path)?;
             let file_content = read_file_content(tx.pending, tx.existed_before, &abs)?.to_string();
             let lang_val = resolve_op_lang(lang.as_deref(), &abs)?;
             let pos = crate::ast::group::parse_group_position(position.as_deref())?;
@@ -611,8 +615,8 @@ pub(crate) fn execute_ast_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::Re
             }
             let rewrite_mods =
                 import_rewrite_modules(*update_imports, old_module_path, new_module_path)?;
-            let abs_source = tx.cwd.join(path);
-            let abs_target = tx.cwd.join(target);
+            let abs_source = stage_path(tx, path)?;
+            let abs_target = stage_path(tx, target)?;
             if crate::ops::file::is_real_directory(&abs_target) {
                 return Err(crate::exit::InvalidInputError {
                     msg: format!("target is a directory: {target}"),
@@ -672,8 +676,8 @@ pub(crate) fn execute_ast_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::Re
         } => {
             let rewrite_mods =
                 import_rewrite_modules(*update_imports, old_module_path, new_module_path)?;
-            let abs_source = tx.cwd.join(source);
-            let abs_target = tx.cwd.join(target);
+            let abs_source = stage_path(tx, source)?;
+            let abs_target = stage_path(tx, target)?;
             if crate::ops::file::is_real_directory(&abs_target) {
                 return Err(crate::exit::InvalidInputError {
                     msg: format!("target is a directory: {target}"),
@@ -728,7 +732,7 @@ pub(crate) fn execute_ast_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::Re
             require_exhaustive,
             lang,
         } => {
-            let abs_source = tx.cwd.join(source);
+            let abs_source = stage_path(tx, source)?;
             let source_content =
                 read_file_content(tx.pending, tx.existed_before, &abs_source)?.to_string();
             let lang_val = resolve_op_lang(lang.as_deref(), &abs_source)?;
@@ -741,7 +745,7 @@ pub(crate) fn execute_ast_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::Re
                 })
                 .collect();
             for t in targets {
-                let abs_target = tx.cwd.join(&t.path);
+                let abs_target = stage_path(tx, &t.path)?;
                 if crate::ops::file::is_real_directory(&abs_target) {
                     return Err(crate::exit::InvalidInputError {
                         msg: format!("target is a directory: {}", t.path),
@@ -763,7 +767,7 @@ pub(crate) fn execute_ast_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::Re
             )?;
             tx.write_file(&abs_source, result.source_content);
             for (target_path, target_content) in &result.targets {
-                let abs_target = tx.cwd.join(target_path);
+                let abs_target = stage_path(tx, target_path)?;
                 tx.write_file(&abs_target, target_content.clone());
             }
             Ok(result.symbols_distributed)

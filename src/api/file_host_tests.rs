@@ -106,6 +106,88 @@ fn file_bytes_dotdot_through_dir_symlink_stays_inside() {
     assert!(!lexical.exists(), "create wrote {}", lexical.display());
 }
 
+#[test]
+fn restore_dotdot_spelling_restores_resolved_file() {
+    let sandbox = tempfile::TempDir::new().unwrap();
+    let mut proj = sandbox.path().to_path_buf();
+    for name in ["d1", "d2", "d3", "d4", "d5", "d6"] {
+        proj.push(name);
+    }
+    proj.push("proj");
+    let nested = proj.join("a").join("b").join("c").join("d").join("e");
+    std::fs::create_dir_all(&nested).unwrap();
+    let inside = proj.join("inside.txt");
+    std::fs::write(&inside, b"payload").unwrap();
+    let link = proj.join("sub");
+    if !try_symlink_dir(&nested, &link) {
+        return;
+    }
+    let mut rel = PathBuf::from("sub");
+    for _ in 0..5 {
+        rel.push("..");
+    }
+    rel.push("inside.txt");
+    let lexical = lexical_collapse(&proj.join(&rel));
+    assert!(lexical.starts_with(sandbox.path()) && !lexical.starts_with(&proj));
+    if let Some(parent) = lexical.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(&lexical, b"decoy").unwrap();
+    let guard = PathGuard::new(proj.clone(), AbsolutePathPolicy::Reject).unwrap();
+    let appended = file_append_bytes(&rel, b"!", ApplyMode::Apply, Some(&guard)).unwrap();
+    assert!(appended.applied, "{appended:?}");
+    assert_eq!(std::fs::read(&inside).unwrap(), b"payload!");
+    assert_eq!(std::fs::read(&lexical).unwrap(), b"decoy");
+    let sessions = crate::backup::list_sessions(&proj).unwrap();
+    let session_dir = proj
+        .join(".patchloom")
+        .join("backups")
+        .join(&sessions[0].timestamp);
+    let manifest_text = std::fs::read_to_string(session_dir.join("manifest.json")).unwrap();
+    assert!(!manifest_text.contains(".."), "{manifest_text}");
+    let blob = session_dir.join("inside.txt");
+    assert!(blob.is_file(), "blob {}", blob.display());
+    assert!(
+        !blob
+            .strip_prefix(&session_dir)
+            .unwrap()
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    );
+    assert!(crate::backup::restore_path_from_latest_backup(&proj, &rel).unwrap());
+    assert_eq!(std::fs::read(&inside).unwrap(), b"payload");
+    assert_eq!(std::fs::read(&lexical).unwrap(), b"decoy");
+    std::fs::write(&inside, b"dirty").unwrap();
+    let restored = crate::backup::restore_session(&proj, &sessions[0].timestamp).unwrap();
+    assert!(restored >= 1);
+    assert_eq!(std::fs::read(&inside).unwrap(), b"payload");
+    assert_eq!(std::fs::read(&lexical).unwrap(), b"decoy");
+
+    let other = proj.join("other.txt");
+    std::fs::write(&other, b"other").unwrap();
+    let mut session = crate::backup::BackupSession::new(&proj).unwrap();
+    session.save_before_write(&proj.join(&rel)).unwrap();
+    session.save_before_write(&other).unwrap();
+    let timestamp = session.finalize().unwrap().unwrap();
+    let both = std::fs::read_to_string(
+        proj.join(".patchloom")
+            .join("backups")
+            .join(&timestamp)
+            .join("manifest.json"),
+    )
+    .unwrap();
+    assert!(!both.contains(".."), "{both}");
+    assert!(both.contains("inside.txt"), "{both}");
+    assert!(both.contains("other.txt"), "{both}");
+    std::fs::write(&inside, b"changed").unwrap();
+    std::fs::write(&other, b"changed").unwrap();
+    let count = crate::backup::restore_session(&proj, &timestamp).unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(std::fs::read(&inside).unwrap(), b"payload");
+    assert_eq!(std::fs::read(&other).unwrap(), b"other");
+    assert_eq!(std::fs::read(&lexical).unwrap(), b"decoy");
+}
+
 /// Delete of the same spelling must remove the resolved file and must not
 /// remove a file at the lexical `..` path. The backup manifest must not keep `..`.
 #[test]

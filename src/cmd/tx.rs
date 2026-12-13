@@ -561,7 +561,24 @@ pub(crate) fn run_parsed_plan(
     // 3c. Take pre-execution symbol snapshot for verification.
     #[cfg(feature = "ast")]
     let verify_before = if !verify_checks.is_empty() {
-        let affected = crate::tx::verify::scan_paths_for_checks(&plan, &cwd, &verify_checks);
+        let affected = match crate::tx::verify::scan_paths_for_checks(&plan, &cwd, &verify_checks) {
+            Ok(paths) => paths,
+            Err(e) => {
+                let msg = e.to_string();
+                let (kind, code) = match exit::classify_typed_error(&e) {
+                    Some((k, c)) => (k, c),
+                    None => ("operation_failed", exit::OPERATION_FAILED),
+                };
+                if structured {
+                    let suggested = exit::suggested_op_from_error(&e);
+                    let ok =
+                        emit_error_json_with_suggested_op(kind, &msg, None, suggested, compact);
+                    return Ok(exit_after_emit(ok, code));
+                }
+                eprintln!("tx: {msg}");
+                return Ok(code);
+            }
+        };
         let mut snaps = Vec::new();
         for check in &verify_checks {
             let snap = match crate::tx::verify::snapshot_symbols(&affected, check) {
@@ -638,7 +655,24 @@ pub(crate) fn run_parsed_plan(
     // 4b. Post-execution verification against pending content.
     #[cfg(feature = "ast")]
     if !verify_before.is_empty() {
-        let affected = crate::tx::verify::scan_paths_for_checks(&plan, &cwd, &verify_checks);
+        let affected = match crate::tx::verify::scan_paths_for_checks(&plan, &cwd, &verify_checks) {
+            Ok(paths) => paths,
+            Err(e) => {
+                let msg = e.to_string();
+                let (kind, code) = match exit::classify_typed_error(&e) {
+                    Some((k, c)) => (k, c),
+                    None => ("operation_failed", exit::OPERATION_FAILED),
+                };
+                if structured {
+                    let suggested = exit::suggested_op_from_error(&e);
+                    let ok =
+                        emit_error_json_with_suggested_op(kind, &msg, None, suggested, compact);
+                    return Ok(exit_after_emit(ok, code));
+                }
+                eprintln!("tx: {msg}");
+                return Ok(code);
+            }
+        };
         let mut any_failed = false;
         let mut messages = Vec::new();
         for (check, before_snap) in &verify_before {

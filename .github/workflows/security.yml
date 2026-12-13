@@ -172,7 +172,7 @@ jobs:
   codeql-gate:
     # Lightweight gate satisfying the "CodeQL (actions)" and "CodeQL (python)"
     # required checks. Passes when the real scan succeeds OR was skipped
-    # (docs-only PR or private repo).
+    # (docs-only PR or private repo). An abandoned scan fails the required check.
     name: "CodeQL (${{ matrix.language }})"
     needs: [codeql-run]
     if: always()
@@ -184,8 +184,8 @@ jobs:
     steps:
       - name: Gate
         run: |
-          if [ "$RESULT" = "failure" ] || [ "$RESULT" = "cancelled" ]; then
-            echo "CodeQL scan failed or was cancelled"
+          if [ "$RESULT" = "failure" ] || [ "$RESULT" = "cancelled" ] || [ "$RESULT" = "abandoned" ]; then
+            echo "CodeQL scan did not succeed: $RESULT"
             exit 1
           fi
         env:

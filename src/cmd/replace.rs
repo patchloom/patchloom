@@ -10,6 +10,7 @@ use crate::ops::replace::{
 use crate::tx::engine::WriteSource;
 use clap::Args;
 use serde::Serialize;
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Args)]
 #[command(after_help = "\
@@ -324,6 +325,82 @@ fn collect_replacements(
     Ok((scan.replacements, scan.zero_match_refused))
 }
 
+/// Walk root when an explicit `..` spelling names a file.
+///
+/// The walker drops a lexical-absent root, so `path_for_io_entry` never
+/// sees it. `None` leaves the spelling alone (glob, no `..`, or not a file).
+fn resolved_file_walk_root(cwd: &Path, spelling: &str) -> anyhow::Result<Option<String>> {
+    if crate::files::looks_like_glob_dest(spelling) {
+        return Ok(None);
+    }
+    let spelling_path = Path::new(spelling);
+    if !spelling_path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Ok(None);
+    }
+    let joined = if spelling_path.is_absolute() {
+        spelling_path.to_path_buf()
+    } else {
+        cwd.join(spelling_path)
+    };
+    let resolved = crate::containment::path_for_io_entry(&joined)
+        .map_err(|err| anyhow::anyhow!("failed to resolve path {spelling}: {err}"))?;
+    if !resolved.is_file() {
+        return Ok(None);
+    }
+    // Stage the resolved file. A lexical pop would edit the outside decoy.
+    match resolved.strip_prefix(cwd) {
+        Ok(rel) if !rel.as_os_str().is_empty() => Ok(Some(rel.to_string_lossy().into_owned())),
+        _ => Ok(Some(resolved.to_string_lossy().into_owned())),
+    }
+}
+
+fn rewrite_dotdot_file_roots(cwd: &Path, spellings: &[String]) -> anyhow::Result<Vec<String>> {
+    let mut out = Vec::with_capacity(spellings.len());
+    for spelling in spellings {
+        if let Some(root) = resolved_file_walk_root(cwd, spelling)? {
+            out.push(root);
+        } else {
+            out.push(spelling.clone());
+        }
+    }
+    Ok(out)
+}
+
+fn any_dotdot_spelling_names_file(cwd: &Path, spellings: &[String]) -> anyhow::Result<bool> {
+    for spelling in spellings {
+        if resolved_file_walk_root(cwd, spelling)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Drop `..` spellings that already name a file so JSON `skipped` does not
+/// claim the resolved file is missing.
+fn retain_skipped_without_resolved_files(
+    cwd: &Path,
+    skipped: Option<Vec<String>>,
+) -> anyhow::Result<Option<Vec<String>>> {
+    let Some(entries) = skipped else {
+        return Ok(None);
+    };
+    let mut kept = Vec::new();
+    for entry in entries {
+        if resolved_file_walk_root(cwd, &entry)?.is_some() {
+            continue;
+        }
+        kept.push(entry);
+    }
+    if kept.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(kept))
+    }
+}
+
 fn collect_replacements_with_list(
     args: &ReplaceArgs,
     global: &GlobalFlags,
@@ -331,12 +408,22 @@ fn collect_replacements_with_list(
 ) -> anyhow::Result<ReplacementScan> {
     let cwd = global.resolve_cwd()?;
     let glob_matcher = crate::build_glob_matcher_from_global(global)?;
+    // Files-from replaces positionals. Do not rewrite `args.paths` in that case.
+    let rewritten_positionals;
+    let rewritten_preload;
+    let (walk_paths, walk_preload) = if let Some(list) = files_from_preload {
+        rewritten_preload = rewrite_dotdot_file_roots(&cwd, list)?;
+        (&args.paths, Some(rewritten_preload.as_slice()))
+    } else {
+        rewritten_positionals = rewrite_dotdot_file_roots(&cwd, &args.paths)?;
+        (&rewritten_positionals, None)
+    };
     let file_paths = crate::files::collect_file_paths_opts_with_list(
-        &args.paths,
+        walk_paths,
         global,
         false,
         Some(&cwd),
-        files_from_preload,
+        walk_preload,
         None,
     )?;
     // Collapse `..` after a directory symlink before the read. The joined
@@ -634,10 +721,23 @@ fn exact_zero_match_refused_from_paths(
     }
     let matched: std::collections::HashSet<&str> =
         replacements.iter().map(|r| r.path.as_str()).collect();
+    // Engine `changes` store the resolved path. A collected `..` spelling is
+    // the same file when both sides resolve to one PathBuf (#2798).
+    let matched_io: std::collections::HashSet<PathBuf> = replacements
+        .iter()
+        .filter_map(|replacement| {
+            crate::containment::path_for_io_entry(Path::new(&replacement.path)).ok()
+        })
+        .collect();
     let mut refused = Vec::new();
     for path in file_paths {
         let path_s = path.to_string_lossy();
         if matched.contains(path_s.as_ref()) {
+            continue;
+        }
+        if let Ok(resolved) = crate::containment::path_for_io_entry(path)
+            && matched_io.contains(&resolved)
+        {
             continue;
         }
         let display = crate::files::relative_display(path, cwd)
@@ -851,6 +951,7 @@ pub fn run(mut args: ReplaceArgs, global: &GlobalFlags) -> anyhow::Result<u8> {
     } else {
         crate::files::scan_missing_entries(global, &cwd, &args.paths)?
     };
+    let skipped = retain_skipped_without_resolved_files(&cwd, skipped)?;
 
     // Context / pure fuzzy: route through the tx engine where the
     // context_filtered_offset and fallback chain live (#1668).
@@ -1007,7 +1108,10 @@ pub fn run(mut args: ReplaceArgs, global: &GlobalFlags) -> anyhow::Result<u8> {
         } else {
             crate::files::all_scan_targets_missing(global, &args.paths, Some(&cwd))?
         };
-        if all_missing {
+        let spellings: &[String] = files_from_list.as_deref().unwrap_or(&args.paths);
+        // A `..` spelling whose resolved file exists is a pattern miss, not
+        // not_found. all_scan_targets_missing only sees the lexical path.
+        if all_missing && !any_dotdot_spelling_names_file(&cwd, spellings)? {
             let msg = format!(
                 "no such file or directory: {}",
                 global.path_scope_description(&args.paths)
@@ -1413,12 +1517,23 @@ fn run_context_replace(
     } else {
         args.paths.clone()
     };
+    // Same pre-walk resolve as exact replace, so a lexical-absent `..`
+    // file is not an empty walk. Op paths come from the walked file.
+    let rewritten_positionals;
+    let rewritten_preload;
+    let (walk_paths, walk_preload) = if let Some(list) = files_from_list {
+        rewritten_preload = rewrite_dotdot_file_roots(cwd, list)?;
+        (&paths, Some(rewritten_preload.as_slice()))
+    } else {
+        rewritten_positionals = rewrite_dotdot_file_roots(cwd, &paths)?;
+        (&rewritten_positionals, None)
+    };
     let file_paths = crate::collect_file_paths_opts_with_list(
-        &paths,
+        walk_paths,
         global,
         false,
         Some(cwd),
-        files_from_list,
+        walk_preload,
         None,
     )?;
     // Empty --files-from is input error on fuzzy/context path too (#1796).

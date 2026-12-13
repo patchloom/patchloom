@@ -1,6 +1,10 @@
-use super::execute::{TxState, read_file_content};
+use super::execute::{TxState, read_file_content, resolve_io_entry};
 use crate::ops::patch::{ApplyHunksOptions, apply_patch_with_loader};
 use crate::plan::Operation;
+
+fn stage_path(tx: &TxState<'_>, rel: &str) -> anyhow::Result<std::path::PathBuf> {
+    resolve_io_entry(&tx.cwd.join(rel), rel)
+}
 
 /// Execute a patch operation within a transaction.
 pub(crate) fn execute_patch_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::Result<usize> {
@@ -45,7 +49,7 @@ pub(crate) fn execute_patch_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::
             let patched_files = apply_patch_with_loader(
                 diff,
                 |path| {
-                    let file_path = tx.cwd.join(path);
+                    let file_path = stage_path(tx, path)?;
                     tx.refuse_soft_non_text(&file_path, path)?;
                     // Content patches load through load_text_strict (follows a
                     // live file symlink; FIFO/socket refuse without hanging).
@@ -54,15 +58,9 @@ pub(crate) fn execute_patch_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::
                     // stays empty for symlink / FIFO / socket (#2290).
                     match read_file_content(tx.pending, tx.existed_before, &file_path) {
                         Ok(s) => Ok(s.to_string()),
-                        Err(e)
-                            if options.on_stale == crate::ops::patch::OnStale::Merge
-                                && crate::exit::classify_typed_error(&e)
-                                    .is_some_and(|(k, _)| k == "not_found") =>
-                        {
-                            // Merge check treats missing dest as empty; apply must too
-                            // so dest occupancy matches dest_exists after the write.
-                            Ok(String::new())
-                        }
+                        // Merge still treats a missing dest as empty inside
+                        // apply_patch_with_loader. Copy and rename sources
+                        // are excluded there, so this callback must not swallow.
                         Err(e) => Err(e),
                     }
                 },
@@ -70,7 +68,7 @@ pub(crate) fn execute_patch_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::
             )?;
             for result in patched_files {
                 if result.is_deletion {
-                    let file_path = tx.cwd.join(&result.path);
+                    let file_path = stage_path(tx, &result.path)?;
                     if !dest_exists(tx, &file_path) {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::NotFound,
@@ -127,8 +125,8 @@ pub(crate) fn execute_patch_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::
                     tx.write_targets.insert(file_path);
                 } else if let Some(ref from) = result.rename_from {
                     // Git rename: load was from `from`; stage rename + new content (#2101).
-                    let from_path = tx.cwd.join(from);
-                    let to_path = tx.cwd.join(&result.path);
+                    let from_path = stage_path(tx, from)?;
+                    let to_path = stage_path(tx, &result.path)?;
                     // Refuse overwrite of an existing dest (parity with file.rename
                     // without force). Case-only renames still allowed.
                     if let Some(msg) = crate::ops::patch::dest_clobber_msg(
@@ -165,7 +163,7 @@ pub(crate) fn execute_patch_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::
                     }
                     tx.deletions.insert(from_path);
                 } else {
-                    let file_path = tx.cwd.join(&result.path);
+                    let file_path = stage_path(tx, &result.path)?;
                     if let Some(msg) = crate::ops::patch::dest_clobber_msg(
                         &result.path,
                         dest_exists(tx, &file_path),
@@ -192,7 +190,7 @@ fn execute_begin_patch(diff: &str, tx: &mut TxState<'_>) -> anyhow::Result<usize
     for op in ops {
         match op {
             BeginPatchOp::Add { path, content } => {
-                let dest = tx.cwd.join(&path);
+                let dest = stage_path(tx, &path)?;
                 if dest.is_dir() {
                     return Err(crate::exit::InvalidInputError {
                         msg: format!(
@@ -211,7 +209,7 @@ fn execute_begin_patch(diff: &str, tx: &mut TxState<'_>) -> anyhow::Result<usize
                 tx.write_file(&dest, content);
             }
             BeginPatchOp::Delete { path } => {
-                let dest = tx.cwd.join(&path);
+                let dest = stage_path(tx, &path)?;
                 if dest.is_dir() {
                     return Err(crate::exit::InvalidInputError {
                         msg: format!("{} is a directory, not a file", dest.display()),
@@ -241,7 +239,7 @@ fn execute_begin_patch(diff: &str, tx: &mut TxState<'_>) -> anyhow::Result<usize
                 hunks,
                 move_to,
             } => {
-                let dest = tx.cwd.join(&path);
+                let dest = stage_path(tx, &path)?;
                 if dest.is_dir() {
                     return Err(crate::exit::InvalidInputError {
                         msg: format!(
@@ -261,7 +259,7 @@ fn execute_begin_patch(diff: &str, tx: &mut TxState<'_>) -> anyhow::Result<usize
                 let original = read_file_content(tx.pending, tx.existed_before, &dest)?.to_string();
                 let updated = apply_codex_hunks(&original, &hunks)?;
                 if let Some(new_path) = move_to {
-                    let new_dest = tx.cwd.join(&new_path);
+                    let new_dest = stage_path(tx, &new_path)?;
                     if dest_exists(tx, &new_dest) {
                         return Err(crate::exit::AlreadyExistsError {
                             msg: format!(
@@ -350,6 +348,7 @@ fn execute_search_replace(
             }
             .into());
         }
+        // ParentDir is rejected above, so this join is not a `..` write.
         let dest = tx.cwd.join(&block.path);
         if dest.is_dir() {
             return Err(crate::exit::InvalidInputError {

@@ -1151,7 +1151,11 @@ impl PatchloomService {
                 svc.check_path(f)?;
             }
             // Same honesty as search: all-missing roots are typos, not empty inventory.
-            if crate::files::all_explicit_paths_missing(&roots, Some(svc.cwd())) {
+            // Resolve `..` after the guard and before the missing check (#2799).
+            let walk_roots = super::list_files::resolve_list_roots(svc.cwd(), &roots).map_err(
+                |err| McpError::invalid_params(err.to_string(), None),
+            )?;
+            if crate::files::all_explicit_paths_missing(&walk_roots, Some(svc.cwd())) {
                 return Err(McpError::invalid_params(
                     format!(
                         "no such file or directory: {}",

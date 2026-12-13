@@ -634,7 +634,8 @@ pub fn find_backup_roots(path: &Path) -> Vec<PathBuf> {
 ///
 /// Pass a project root, or an external store from [`BackupSession::with_store`]
 /// or [`with_backup_store`]. An external store lists `<store>/<timestamp>`
-/// (#2791).
+/// (#2791). A `.patchloom/backups` directory inside that store does not
+/// change the listing root.
 ///
 /// Session directories without a readable `manifest.json` (or with corrupt
 /// JSON) are omitted. This helper does not print. CLI `undo --list` puts
@@ -703,10 +704,17 @@ fn collect_listed_sessions(project_root: &Path) -> anyhow::Result<(Vec<Manifest>
         kb.cmp(&ka)
     });
 
+    let marked_store = is_store_marker(&backup_dir);
     let mut sessions = Vec::new();
     for entry in entries {
         let session_dir = entry.path();
         let dir_id = entry.file_name().to_string_lossy().into_owned();
+        // `.patchloom` is the nested container, not a flat session id.
+        if marked_store
+            && path_component_eq_ignore_ascii_case(OsStr::new(&dir_id), OsStr::new(".patchloom"))
+        {
+            continue;
+        }
         if let Err(reason) = validate_session_id(&dir_id) {
             warnings.push(format!(
                 "warning: backup session {} has an invalid directory name ({reason})",
@@ -1033,6 +1041,17 @@ pub fn restore_path_from_session_with_guard(
 ///
 /// A write through a symlink stores the regular target. Restore of the link
 /// path has to try that target or it returns false and leaves the edit.
+fn push_spelling(out: &mut Vec<String>, spelling: String) {
+    if !out.iter().any(|existing| existing == &spelling) {
+        out.push(spelling);
+    }
+}
+
+fn spelling_has_parent_dir(path: &Path) -> bool {
+    path.components()
+        .any(|component| matches!(component, Component::ParentDir))
+}
+
 fn path_spellings(path: &Path, project_root: &Path) -> Vec<String> {
     let mut out = vec![
         sanitize_rel_path(path, project_root)
@@ -1041,11 +1060,40 @@ fn path_spellings(path: &Path, project_root: &Path) -> Vec<String> {
         path.to_string_lossy().into_owned(),
     ];
     if let Some(target) = regular_target_of_symlink(path) {
-        out.push(
+        push_spelling(
+            &mut out,
             sanitize_rel_path(&target, project_root)
                 .to_string_lossy()
                 .into_owned(),
         );
+    }
+    let joined = if path.is_relative() {
+        let joined = project_root.join(path);
+        push_spelling(&mut out, joined.to_string_lossy().into_owned());
+        joined
+    } else {
+        path.to_path_buf()
+    };
+    // No `..`: keep the spellings above, including a final symlink target.
+    if !spelling_has_parent_dir(&joined) {
+        return out;
+    }
+    let openable = crate::containment::prefer_openable_path(&joined);
+    // Same resolve as the write: follow a directory symlink, then apply `..`.
+    let Ok(resolved) = crate::containment::path_for_io(&openable) else {
+        return out;
+    };
+    let content_path = regular_target_of_symlink(&resolved).unwrap_or(resolved);
+    let sanitized = sanitize_rel_path(&content_path, project_root);
+    if !spelling_has_parent_dir(&sanitized) {
+        push_spelling(&mut out, sanitized.to_string_lossy().into_owned());
+    }
+    // Delete rows keep the final name. Add that key when it differs.
+    if let Ok(entry) = crate::containment::path_for_io_entry(&openable) {
+        let entry_rel = sanitize_rel_path(&entry, project_root);
+        if !spelling_has_parent_dir(&entry_rel) {
+            push_spelling(&mut out, entry_rel.to_string_lossy().into_owned());
+        }
     }
     out
 }
@@ -1057,7 +1105,7 @@ fn manifest_has_path(entries: &[ManifestEntry], path: &Path, project_root: &Path
         .any(|entry| spells.iter().any(|s| s == &entry.path))
 }
 
-fn find_manifest_entry<'a>(
+pub(crate) fn find_manifest_entry<'a>(
     entries: &'a [ManifestEntry],
     path: &Path,
     project_root: &Path,
@@ -1591,15 +1639,16 @@ fn is_store_marker(dir: &Path) -> bool {
     std::fs::read(dir.join(STORE_MARKER)).ok().as_deref() == Some(STORE_MARKER_BYTES)
 }
 
-/// `.patchloom/backups` when that tree exists. Otherwise the directory itself
-/// when it is an external store. A plain project with no backups stays empty.
+/// Marked external stores list `<store>/<timestamp>`. A nested
+/// `.patchloom/backups` inside that store is not the listing root.
+/// Unmarked directories still list `<root>/.patchloom/backups` when it exists.
 fn backup_listing_dir(root_or_store: &Path) -> Option<PathBuf> {
+    if is_store_marker(root_or_store) {
+        return Some(root_or_store.to_path_buf());
+    }
     let nested = root_or_store.join(BACKUP_DIR);
     if nested.is_dir() {
         return Some(nested);
-    }
-    if is_store_marker(root_or_store) {
-        return Some(root_or_store.to_path_buf());
     }
     None
 }
@@ -1666,12 +1715,9 @@ fn contained_session_dir(
 fn find_existing_session(root_or_store: &Path, timestamp: &str) -> anyhow::Result<Option<PathBuf>> {
     let mut parents = Vec::new();
     parents.push(root_or_store.join(BACKUP_DIR));
-    if is_store_marker(root_or_store)
-        || root_or_store
-            .join(timestamp)
-            .join("manifest.json")
-            .is_file()
-    {
+    // Flat <store>/<id> sessions exist only in a marked external store.
+    // An unmarked project child with manifest.json is not a session (#2802).
+    if is_store_marker(root_or_store) {
         parents.push(root_or_store.to_path_buf());
     }
     if let Some(store) = active_backup_store()
@@ -2105,6 +2151,36 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("timestamp") || w.contains("1789_1_0")),
             "mismatch must be warned, got: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn remove_session_does_not_delete_project_child_with_manifest() {
+        let dir = TempDir::new().unwrap();
+        let notes = dir.path().join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(notes.join("manifest.json"), r#"{ "name": "notes" }"#).unwrap();
+        std::fs::write(notes.join("keep.txt"), "keep").unwrap();
+        remove_session(dir.path(), "notes").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(notes.join("keep.txt")).unwrap(),
+            "keep"
+        );
+
+        write_named_session(dir.path(), "real-session");
+        remove_session(dir.path(), "real-session").unwrap();
+        assert!(!dir.path().join(BACKUP_DIR).join("real-session").exists());
+        assert_eq!(
+            std::fs::read_to_string(notes.join("keep.txt")).unwrap(),
+            "keep"
+        );
+
+        write_named_session(dir.path(), "notes");
+        remove_session(dir.path(), "notes").unwrap();
+        assert!(!dir.path().join(BACKUP_DIR).join("notes").exists());
+        assert_eq!(
+            std::fs::read_to_string(notes.join("keep.txt")).unwrap(),
+            "keep"
         );
     }
 
@@ -3724,6 +3800,65 @@ mod tests {
         assert!(store.join(&ts).join("manifest.json").is_file());
         assert!(!project.path().join(".patchloom").exists());
         let _ = std::fs::remove_dir_all(&store);
+    }
+
+    #[test]
+    fn external_store_with_nested_backups_lists_flat_sessions() {
+        let project = TempDir::new().unwrap();
+        let store = TempDir::new().unwrap();
+        let nested = store.path().join(".patchloom").join("backups").join("old");
+        std::fs::create_dir_all(&nested).unwrap();
+        let old = Manifest {
+            timestamp: "old".into(),
+            entries: Vec::new(),
+            created_dirs: Vec::new(),
+        };
+        std::fs::write(
+            nested.join("manifest.json"),
+            serde_json::to_string(&old).unwrap(),
+        )
+        .unwrap();
+        let file = project.path().join("a.txt");
+        std::fs::write(&file, "old\n").unwrap();
+        with_backup_store(store.path(), || {
+            crate::api::replace_text(
+                &file,
+                "old",
+                "new",
+                &crate::api::ReplaceOptions::default(),
+                crate::api::ApplyMode::Apply,
+                None,
+            )
+            .unwrap();
+        });
+        let sessions = list_sessions(store.path()).unwrap();
+        assert!(
+            sessions.iter().any(|session| {
+                store
+                    .path()
+                    .join(&session.timestamp)
+                    .join("manifest.json")
+                    .is_file()
+                    && !session.timestamp.contains('/')
+                    && !session.timestamp.contains('\\')
+            }),
+            "flat session missing: {sessions:?}"
+        );
+        assert!(
+            sessions.iter().all(|session| session.timestamp != "old"),
+            "nested session is ignored, not listed beside the flat one: {sessions:?}"
+        );
+        assert!(restore_path_from_latest_backup(store.path(), &file).unwrap());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "old\n");
+        assert!(!project.path().join(".patchloom").exists());
+        assert!(nested.join("manifest.json").is_file());
+        let (_listed, warnings) = collect_listed_sessions(store.path()).unwrap();
+        assert!(
+            warnings
+                .iter()
+                .all(|warning| !warning.contains(".patchloom")),
+            "listing must not warn about the .patchloom container: {warnings:?}"
+        );
     }
 
     #[test]

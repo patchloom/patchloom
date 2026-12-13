@@ -234,6 +234,115 @@ fn path_err_preserves_io_not_found() {
     );
 }
 
+fn plan_with_op(op: serde_json::Value) -> crate::plan::Plan {
+    serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "operations": [op]
+    }))
+    .expect("plan json")
+}
+
+#[test]
+fn resolve_not_found_matches_file_delete_kind() {
+    let cwd = PathBuf::from(format!(
+        "patchloom-missing-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    let op_path = "child/../leaf.txt";
+    let rows = [
+        serde_json::json!({"op": "read", "path": op_path}),
+        serde_json::json!({"op": "replace", "path": op_path, "old": "a", "new": "b"}),
+        serde_json::json!({"op": "search", "path": op_path, "pattern": "a"}),
+        serde_json::json!({"op": "tidy.fix", "path": op_path}),
+        serde_json::json!({
+            "op": "md.replace_section",
+            "path": op_path,
+            "heading": "H",
+            "content": "c"
+        }),
+        serde_json::json!({
+            "op": "doc.set",
+            "path": op_path,
+            "selector": "k",
+            "value": 1,
+            "if_exists": false
+        }),
+        serde_json::json!({"op": "file.delete", "path": op_path, "if_exists": false}),
+    ];
+    let mut kinds = Vec::new();
+    for op in &rows {
+        let report = crate::tx::execute_plan_direct(plan_with_op(op.clone()), &cwd, None)
+            .expect("plan returns a report");
+        let msg = report.error.clone().unwrap_or_default();
+        assert!(!report.ok, "{op} {report:?}");
+        assert!(!report.applied, "{op} {report:?}");
+        if op["op"] != "file.delete" {
+            assert!(
+                msg.contains("failed to resolve path"),
+                "{op} message: {msg}"
+            );
+            assert!(msg.contains(op_path), "{op} message: {msg}");
+        }
+        kinds.push(report.error_kind);
+    }
+    let file_delete_kind = kinds.last().cloned().expect("file.delete row");
+    assert_eq!(file_delete_kind.as_deref(), Some("not_found"));
+    for (op, kind) in rows.iter().zip(kinds.iter()) {
+        assert_eq!(kind, &file_delete_kind, "{op}");
+    }
+}
+
+#[test]
+fn if_exists_soft_skips_resolved_missing_leaf() {
+    let dir = TempDir::new().unwrap();
+    let path = "child/../missing.txt";
+    let soft = [
+        serde_json::json!({"op": "replace", "path": path, "old": "a", "new": "b", "if_exists": true}),
+        serde_json::json!({
+            "op": "doc.set",
+            "path": path,
+            "selector": "k",
+            "value": 1,
+            "if_exists": true
+        }),
+        serde_json::json!({"op": "file.delete", "path": path, "if_exists": true}),
+    ];
+    for op in &soft {
+        let report = crate::tx::execute_plan_direct(plan_with_op(op.clone()), dir.path(), None)
+            .expect("plan returns a report");
+        assert!(report.ok, "{op} {report:?}");
+        assert!(report.error_kind.is_none(), "{op} {report:?}");
+        assert!(!dir.path().join("missing.txt").exists());
+    }
+    let hard = [
+        serde_json::json!({"op": "replace", "path": path, "old": "a", "new": "b", "if_exists": false}),
+        serde_json::json!({
+            "op": "doc.set",
+            "path": path,
+            "selector": "k",
+            "value": 1,
+            "if_exists": false
+        }),
+    ];
+    for op in &hard {
+        let report = crate::tx::execute_plan_direct(plan_with_op(op.clone()), dir.path(), None)
+            .expect("plan returns a report");
+        assert_eq!(
+            report.error_kind.as_deref(),
+            Some("not_found"),
+            "{report:?}"
+        );
+        let msg = report.error.clone().unwrap_or_default();
+        assert!(msg.contains("failed to read"), "{msg}");
+        assert!(!msg.contains("failed to resolve path"), "{msg}");
+        assert!(!report.applied, "{report:?}");
+    }
+}
+
 #[test]
 fn flush_doc_cache_keeps_invalid_input_for_ini_key() {
     let path = PathBuf::from("t.ini");
@@ -1742,6 +1851,28 @@ fn read_past_eof_is_no_matches() {
     assert!(!report.ok, "{report:?}");
 }
 
+fn try_symlink_dir(target: &std::path::Path, link: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        match std::os::windows::fs::symlink_dir(target, link) {
+            Ok(()) => true,
+            Err(err) => {
+                eprintln!("skip dir symlink test: {err}");
+                false
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, link);
+        false
+    }
+}
+
 fn try_symlink_file(target: &std::path::Path, link: &std::path::Path) -> bool {
     #[cfg(unix)]
     {
@@ -1762,6 +1893,91 @@ fn try_symlink_file(target: &std::path::Path, link: &std::path::Path) -> bool {
         let _ = (target, link);
         false
     }
+}
+
+#[test]
+fn file_delete_dotdot_through_dir_symlink_removes_resolved_entry() {
+    use crate::containment::{AbsolutePathPolicy, PathGuard};
+    use std::path::{Component, Path};
+
+    let sandbox = TempDir::new().unwrap();
+    let mut proj = sandbox.path().to_path_buf();
+    for name in ["d1", "d2", "d3", "d4", "d5", "d6"] {
+        proj.push(name);
+    }
+    proj.push("proj");
+    let nested = proj.join("a").join("b").join("c").join("d").join("e");
+    std::fs::create_dir_all(&nested).unwrap();
+    let link = proj.join("sub");
+    if !try_symlink_dir(&nested, &link) {
+        return;
+    }
+    let mut rel = std::path::PathBuf::from("sub");
+    for _ in 0..5 {
+        rel.push("..");
+    }
+    rel.push("inside.txt");
+    let rel = rel.to_string_lossy().replace('\\', "/");
+    let lexical = {
+        let mut out = std::path::PathBuf::new();
+        for component in proj.join(&rel).components() {
+            match component {
+                Component::ParentDir => {
+                    out.pop();
+                }
+                Component::CurDir => {}
+                other => out.push(other),
+            }
+        }
+        out
+    };
+    assert!(lexical.starts_with(sandbox.path()) && !lexical.starts_with(&proj));
+    if let Some(parent) = lexical.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(&lexical, "decoy").unwrap();
+    let inside = proj.join("inside.txt");
+    std::fs::write(&inside, "payload").unwrap();
+    let resolved = crate::containment::path_for_io_entry(&proj.join(&rel)).unwrap();
+    assert_eq!(
+        resolved,
+        crate::containment::safe_canonicalize(&inside).unwrap()
+    );
+    let guard = PathGuard::new(proj.clone(), AbsolutePathPolicy::Reject).unwrap();
+    assert!(
+        guard.check_path_entry(&rel).is_ok(),
+        "guard must allow the spelling"
+    );
+    let plan: crate::plan::Plan = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "operations": [{"op": "file.delete", "path": rel}]
+    }))
+    .unwrap();
+    let report = crate::tx::execute_plan_direct(plan, &proj, Some(&guard)).unwrap();
+    assert!(report.ok && report.applied, "{report:?}");
+    assert_eq!(report.files_deleted, 1, "{report:?}");
+    assert!(
+        report.error.as_deref().unwrap_or("").is_empty(),
+        "{report:?}"
+    );
+    assert_eq!(report.changes.len(), 1, "{report:?}");
+    assert_eq!(report.changes[0].action, "deleted");
+    let shown = &report.changes[0].path;
+    // Disk checks stay green if only commit resolves. The staged path is the arm.
+    assert!(
+        !Path::new(shown)
+            .components()
+            .any(|component| matches!(component, Component::ParentDir)),
+        "staged change path still has ..: {shown}"
+    );
+    assert!(
+        shown == "inside.txt" || Path::new(shown) == resolved.as_path(),
+        "shown {shown} resolved {}",
+        resolved.display()
+    );
+    assert!(!inside.exists());
+    assert_eq!(std::fs::read_to_string(&lexical).unwrap(), "decoy");
+    assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
 }
 
 fn symlink_link_bytes(link: &std::path::Path) -> Vec<u8> {
@@ -2041,6 +2257,160 @@ fn tidy_fix_directory_includes_hidden_files() {
         std::fs::read_to_string(sub.join(".git").join("config")).unwrap(),
         "bare"
     );
+}
+
+struct DotdotFile {
+    _sandbox: TempDir,
+    proj: PathBuf,
+    rel: String,
+    lexical: PathBuf,
+    resolved: PathBuf,
+}
+
+fn try_dotdot_file(name: &str, resolved_body: &str, decoy_body: &str) -> Option<DotdotFile> {
+    let sandbox = TempDir::new().unwrap();
+    let mut proj = sandbox.path().to_path_buf();
+    for part in ["d1", "d2", "d3", "d4", "d5", "d6"] {
+        proj.push(part);
+    }
+    proj.push("proj");
+    let nested = proj.join("a").join("b").join("c").join("d").join("e");
+    std::fs::create_dir_all(&nested).unwrap();
+    if !try_symlink_dir(&nested, &proj.join("sub")) {
+        eprintln!("skip dir symlink test: could not create sub");
+        return None;
+    }
+    let mut rel_buf = std::path::PathBuf::from("sub");
+    for _ in 0..5 {
+        rel_buf.push("..");
+    }
+    rel_buf.push(name);
+    let rel = rel_buf.to_string_lossy().replace('\\', "/");
+    let lexical = {
+        let mut out = std::path::PathBuf::new();
+        for component in proj.join(&rel).components() {
+            match component {
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                std::path::Component::CurDir => {}
+                other => out.push(other),
+            }
+        }
+        out
+    };
+    assert!(lexical.starts_with(sandbox.path()) && !lexical.starts_with(&proj));
+    if let Some(parent) = lexical.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(&lexical, decoy_body).unwrap();
+    let resolved = proj.join(name);
+    std::fs::write(&resolved, resolved_body).unwrap();
+    let opened = crate::containment::path_for_io_entry(&proj.join(&rel)).unwrap();
+    assert_eq!(
+        opened,
+        crate::containment::safe_canonicalize(&resolved).unwrap()
+    );
+    assert_ne!(
+        crate::containment::safe_canonicalize(&lexical).unwrap(),
+        opened
+    );
+    Some(DotdotFile {
+        _sandbox: sandbox,
+        proj,
+        rel,
+        lexical,
+        resolved,
+    })
+}
+
+#[test]
+fn expected_sha256_dotdot_hashes_resolved_file() {
+    let Some(fix) = try_dotdot_file("inside.txt", "hello\nworld\n", "decoy\n") else {
+        return;
+    };
+    let decoy_hash = crate::ops::read::sha256_hex(b"decoy\n");
+    let resolved_hash = crate::ops::read::sha256_hex(b"hello\nworld\n");
+    let stale: crate::plan::Plan = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "expected_sha256": {fix.rel.clone(): decoy_hash},
+        "operations": [{
+            "op": "replace",
+            "path": fix.rel,
+            "old": "hello",
+            "new": "bye"
+        }]
+    }))
+    .unwrap();
+    let report = crate::tx::execute_plan_direct(stale, &fix.proj, None).unwrap();
+    assert_eq!(report.error_kind.as_deref(), Some("stale"), "{report:?}");
+    assert!(!report.applied && !report.ok, "{report:?}");
+    assert_eq!(
+        std::fs::read_to_string(&fix.resolved).unwrap(),
+        "hello\nworld\n"
+    );
+    assert_eq!(std::fs::read_to_string(&fix.lexical).unwrap(), "decoy\n");
+
+    let plan: crate::plan::Plan = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "expected_sha256": {fix.rel.clone(): resolved_hash},
+        "operations": [
+            {"op": "replace", "path": fix.rel, "old": "hello", "new": "HELLO"},
+            {"op": "replace", "path": fix.rel, "old": "world", "new": "WORLD"}
+        ]
+    }))
+    .unwrap();
+    let report = crate::tx::execute_plan_direct(plan, &fix.proj, None).unwrap();
+    assert!(report.ok && report.applied, "{report:?}");
+    assert_eq!(
+        std::fs::read_to_string(&fix.resolved).unwrap(),
+        "HELLO\nWORLD\n"
+    );
+    assert_eq!(std::fs::read_to_string(&fix.lexical).unwrap(), "decoy\n");
+}
+
+#[test]
+fn expected_sha256_dotdot_patch_writes_resolved_file() {
+    let Some(fix) = try_dotdot_file("inside.txt", "hello\nworld\n", "decoy\n") else {
+        return;
+    };
+    let hash = crate::ops::read::sha256_hex(b"hello\nworld\n");
+    let begin = format!(
+        "*** Begin Patch\n*** Update File: {}\n@@\n-hello\n+HELLO\n*** End Patch\n",
+        fix.rel
+    );
+    let plan: crate::plan::Plan = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "expected_sha256": {fix.rel.clone(): hash},
+        "operations": [{"op": "patch.apply", "diff": begin}]
+    }))
+    .unwrap();
+    let report = crate::tx::execute_plan_direct(plan, &fix.proj, None).unwrap();
+    assert!(report.ok && report.applied, "{report:?}");
+    assert_eq!(
+        std::fs::read_to_string(&fix.resolved).unwrap(),
+        "HELLO\nworld\n"
+    );
+    assert_eq!(std::fs::read_to_string(&fix.lexical).unwrap(), "decoy\n");
+
+    std::fs::write(&fix.resolved, "hello\nworld\n").unwrap();
+    let diff = format!(
+        "--- a/{rel}\n+++ b/{rel}\n@@ -1,2 +1,2 @@\n-hello\n+HELLO\n world\n",
+        rel = fix.rel
+    );
+    let plan: crate::plan::Plan = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "expected_sha256": {fix.rel.clone(): hash},
+        "operations": [{"op": "patch.apply", "diff": diff}]
+    }))
+    .unwrap();
+    let report = crate::tx::execute_plan_direct(plan, &fix.proj, None).unwrap();
+    assert!(report.ok && report.applied, "{report:?}");
+    assert_eq!(
+        std::fs::read_to_string(&fix.resolved).unwrap(),
+        "HELLO\nworld\n"
+    );
+    assert_eq!(std::fs::read_to_string(&fix.lexical).unwrap(), "decoy\n");
 }
 
 #[test]

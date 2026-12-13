@@ -8,7 +8,7 @@ use crate::cli::global::GlobalFlags;
 use crate::exit;
 use clap::Args;
 use serde::Serialize;
-use std::path::Path;
+use std::path::{Component, Path};
 
 /// Default cap when the caller omits `max_results` (agent context budget).
 pub(crate) const DEFAULT_LIST_MAX_RESULTS: usize = 500;
@@ -50,6 +50,28 @@ pub struct ListFilesArgs {
     pub include_hidden: bool,
 }
 
+/// Walk roots for list-files. A `..` spelling is `path_for_io_entry` so a
+/// directory symlink is followed before `..` collapses. Other roots stay
+/// as the caller spelled them. Containment is the caller's job, before this.
+pub(crate) fn resolve_list_roots(cwd: &Path, roots: &[String]) -> anyhow::Result<Vec<String>> {
+    let mut out = Vec::with_capacity(roots.len());
+    for root in roots {
+        let root_path = Path::new(root);
+        if crate::files::looks_like_glob_dest(root)
+            || !root_path
+                .components()
+                .any(|component| matches!(component, Component::ParentDir))
+        {
+            out.push(root.clone());
+            continue;
+        }
+        let resolved = crate::containment::path_for_io_entry(&cwd.join(root_path))
+            .map_err(|err| anyhow::anyhow!("failed to resolve path {root}: {err}"))?;
+        out.push(resolved.to_string_lossy().into_owned());
+    }
+    Ok(out)
+}
+
 /// Collect a bounded inventory of files under `roots` with the same ignore /
 /// exclude / glob rules as search walks.
 pub(crate) fn collect_list_files(
@@ -69,8 +91,10 @@ pub(crate) fn collect_list_files(
     // then filter: deep monorepos stay cheap when agents pass max_depth.
     // max_results still collects all matches in-depth then caps (total_matched
     // honesty when truncated).
+    let requested = roots.to_vec();
+    let walk_roots = resolve_list_roots(cwd, roots)?;
     let mut paths = crate::files::collect_file_paths_opts_depth(
-        roots,
+        &walk_roots,
         global,
         include_hidden,
         Some(cwd),
@@ -84,7 +108,8 @@ pub(crate) fn collect_list_files(
     // replace, tidy), not inside the collector — mirror that here (#2076).
     let glob_matcher = crate::files::build_glob_matcher_from_global(global)?;
     if glob_matcher.is_some() {
-        let glob_roots = crate::files::collect_glob_roots_from_global(roots, global, Some(cwd))?;
+        let glob_roots =
+            crate::files::collect_glob_roots_from_global(&walk_roots, global, Some(cwd))?;
         paths.retain(|p| {
             crate::files::matches_glob_with_roots(p, glob_matcher.as_ref(), &glob_roots)
         });
@@ -107,7 +132,7 @@ pub(crate) fn collect_list_files(
         paths: rel,
         truncated,
         total_matched: if truncated { Some(total) } else { None },
-        roots: roots.to_vec(),
+        roots: requested,
     })
 }
 
@@ -141,7 +166,8 @@ pub fn run(args: ListFilesArgs, global: &GlobalFlags) -> anyhow::Result<u8> {
         args.paths.clone()
     };
     global.check_paths_contained(&cwd, &roots)?;
-    if crate::files::all_explicit_paths_missing(&roots, Some(&cwd)) {
+    let walk_roots = resolve_list_roots(&cwd, &roots)?;
+    if crate::files::all_explicit_paths_missing(&walk_roots, Some(&cwd)) {
         let msg = format!("no such file or directory: {}", roots.join(", "));
         global.emit_error_json_kind(Some("not_found"), &msg)?;
         return Ok(exit::FAILURE);
@@ -516,5 +542,118 @@ mod tests {
             Some("invalid_input"),
             "empty --files-from must be invalid_input, not an empty inventory: {err:#}"
         );
+    }
+
+    #[test]
+    fn list_files_dotdot_through_dir_symlink_lists_resolved_dir() {
+        let sandbox = TempDir::new().unwrap();
+        let mut proj = sandbox.path().to_path_buf();
+        for name in ["d1", "d2", "d3", "d4", "d5", "d6"] {
+            proj.push(name);
+        }
+        proj.push("proj");
+        let nested = proj.join("a").join("b").join("c").join("d").join("e");
+        fs::create_dir_all(&nested).unwrap();
+        let link = proj.join("sub");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&nested, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&nested, &link).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+        if !linked {
+            return;
+        }
+        let spelling = |name: &str| {
+            let mut rel = std::path::PathBuf::from("sub");
+            for _ in 0..5 {
+                rel.push("..");
+            }
+            rel.push(name);
+            rel.to_string_lossy().replace('\\', "/")
+        };
+        let lexical_of = |rel: &str| {
+            let mut out = std::path::PathBuf::new();
+            for component in proj.join(rel).components() {
+                match component {
+                    Component::ParentDir => {
+                        out.pop();
+                    }
+                    Component::CurDir => {}
+                    other => out.push(other),
+                }
+            }
+            out
+        };
+        let global = GlobalFlags::test_with_cwd(&proj);
+
+        let resolved_rel = spelling("only-resolved");
+        let lexical_resolved = lexical_of(&resolved_rel);
+        assert!(
+            lexical_resolved.starts_with(sandbox.path()) && !lexical_resolved.starts_with(&proj)
+        );
+        assert!(!lexical_resolved.exists());
+        fs::create_dir_all(proj.join("only-resolved")).unwrap();
+        fs::write(proj.join("only-resolved").join("marker.txt"), "m\n").unwrap();
+        let report = collect_list_files(
+            std::slice::from_ref(&resolved_rel),
+            &global,
+            &proj,
+            500,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(report.roots, vec![resolved_rel.clone()]);
+        assert!(
+            report
+                .paths
+                .iter()
+                .any(|path| path.ends_with("only-resolved/marker.txt")),
+            "{:?}",
+            report.paths
+        );
+        assert!(report.paths.iter().all(|path| !path.contains("..")));
+        assert!(report.paths.iter().all(|path| !path.contains("decoy")));
+        let code = run(
+            ListFilesArgs {
+                paths: vec![resolved_rel],
+                max_results: 0,
+                max_depth: None,
+                include_hidden: false,
+            },
+            &global,
+        )
+        .unwrap();
+        assert_eq!(code, exit::SUCCESS);
+
+        let lexical_rel = spelling("only-lexical");
+        let lexical_dir = lexical_of(&lexical_rel);
+        assert!(lexical_dir.starts_with(sandbox.path()) && !lexical_dir.starts_with(&proj));
+        assert!(!proj.join("only-lexical").exists());
+        fs::create_dir_all(&lexical_dir).unwrap();
+        fs::write(lexical_dir.join("decoy.txt"), "d\n").unwrap();
+        let missed = collect_list_files(
+            std::slice::from_ref(&lexical_rel),
+            &global,
+            &proj,
+            500,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(missed.paths.is_empty(), "{:?}", missed.paths);
+        assert!(missed.paths.iter().all(|path| !path.contains("decoy")));
+        let code = run(
+            ListFilesArgs {
+                paths: vec![lexical_rel],
+                max_results: 0,
+                max_depth: None,
+                include_hidden: false,
+            },
+            &global,
+        )
+        .unwrap();
+        assert_eq!(code, exit::FAILURE);
     }
 }

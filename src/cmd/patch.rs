@@ -188,8 +188,9 @@ fn read_diff_input(
 /// Load a patch *target* file under Strict content rules with NotFound policy.
 ///
 /// - Text: `Ok(content)`
-/// - Missing + `missing_as_empty`: `Ok("")` (creation / merge check;
-///   empty-hunk delete still peels `NotFound`)
+/// - Missing + `missing_as_empty`: `Ok("")` for a missing destination
+///   (a creation, or a merge of a file that is not a copy or rename source).
+///   Not for `copy_from` or `rename_from`. Empty-hunk delete still peels `NotFound`.
 /// - Missing + not empty: `Err(NotFound)`
 /// - Binary / invalid UTF-8: `Err(Binary)` / `Err(InvalidEncoding)` (#1963)
 /// - Permission / other non-NotFound IO from `load_text_strict`: `Err(InvalidInput)`
@@ -206,6 +207,13 @@ enum PatchTargetError {
     /// Unreadable existing path (fail-closed `invalid_input`, exit 1).
     InvalidInput(String),
     Io(String),
+}
+
+fn missing_as_empty_for_patch_load(pf: &crate::ops::patch::PatchFile, merge_mode: bool) -> bool {
+    if pf.requires_existing_source() {
+        return false;
+    }
+    merge_mode || pf.is_creation
 }
 
 fn load_patch_target(
@@ -812,7 +820,11 @@ pub fn run(args: PatchArgs, global: &GlobalFlags) -> anyhow::Result<u8> {
             // to an outside file is guard_rejected. Copy sources are reads too.
             global.check_paths_contained(&cwd, [load_rel])?;
             // Strict target load (#1896); creation allows missing → empty.
-            let original = match load_patch_target(&file_path, load_rel, pf.is_creation) {
+            let original = match load_patch_target(
+                &file_path,
+                load_rel,
+                missing_as_empty_for_patch_load(pf, false),
+            ) {
                 Ok(s) => s,
                 Err(PatchTargetError::NotFound) => {
                     let msg = format!("file not found: {}", file_path.display());
@@ -985,7 +997,11 @@ pub fn run(args: PatchArgs, global: &GlobalFlags) -> anyhow::Result<u8> {
             // symlink and load_text_strict would then read outside.
             global.check_paths_contained(&cwd, [load_rel])?;
             // Merge check: missing target → empty (creation / hunked merge).
-            let original = match load_patch_target(&file_path, load_rel, true) {
+            let original = match load_patch_target(
+                &file_path,
+                load_rel,
+                missing_as_empty_for_patch_load(pf, true),
+            ) {
                 Ok(s) => s,
                 Err(PatchTargetError::Binary(msg)) => {
                     global.emit_error_json_kind(Some("binary"), &msg)?;
@@ -1508,6 +1524,173 @@ mod tests {
         .unwrap();
         assert_eq!(code, exit::CHANGES_DETECTED);
         assert!(!tmp.path().join(".brand-new").exists());
+    }
+
+    #[test]
+    fn merge_check_missing_copy_source_is_not_found() {
+        let tmp = TempDir::new().unwrap();
+        let diff_path = tmp.path().join("copy.patch");
+        std::fs::write(
+            &diff_path,
+            "diff --git a/missing.rs b/dst.rs\n\
+             similarity index 100%\n\
+             copy from missing.rs\n\
+             copy to dst.rs\n",
+        )
+        .unwrap();
+        let mut global = GlobalFlags::test_with_cwd(tmp.path());
+        global.check = true;
+        let code = run(
+            PatchArgs {
+                action: PatchAction::Merge {
+                    file: Some(diff_path.to_string_lossy().into_owned()),
+                    stdin: false,
+                    allow_conflicts: false,
+                },
+                write: Default::default(),
+            },
+            &global,
+        )
+        .unwrap();
+        assert_eq!(code, exit::FAILURE);
+        assert!(!tmp.path().join("dst.rs").exists());
+
+        let rename_path = tmp.path().join("rename.patch");
+        std::fs::write(
+            &rename_path,
+            "diff --git a/missing.rs b/dst.rs\n\
+             similarity index 100%\n\
+             rename from missing.rs\n\
+             rename to dst.rs\n",
+        )
+        .unwrap();
+        global.check = true;
+        global.apply = false;
+        let code = run(
+            PatchArgs {
+                action: PatchAction::Merge {
+                    file: Some(rename_path.to_string_lossy().into_owned()),
+                    stdin: false,
+                    allow_conflicts: false,
+                },
+                write: Default::default(),
+            },
+            &global,
+        )
+        .unwrap();
+        assert_eq!(code, exit::FAILURE);
+        assert!(!tmp.path().join("dst.rs").exists());
+
+        std::fs::write(tmp.path().join("src.rs"), "keep\n").unwrap();
+        let live = tmp.path().join("live.patch");
+        std::fs::write(
+            &live,
+            "diff --git a/src.rs b/copied.rs\n\
+             similarity index 100%\n\
+             copy from src.rs\n\
+             copy to copied.rs\n",
+        )
+        .unwrap();
+        let code = run(
+            PatchArgs {
+                action: PatchAction::Merge {
+                    file: Some(live.to_string_lossy().into_owned()),
+                    stdin: false,
+                    allow_conflicts: false,
+                },
+                write: Default::default(),
+            },
+            &global,
+        )
+        .unwrap();
+        assert_eq!(code, exit::CHANGES_DETECTED);
+        assert!(!tmp.path().join("copied.rs").exists());
+    }
+
+    #[test]
+    fn merge_apply_missing_copy_source_does_not_write() {
+        let tmp = TempDir::new().unwrap();
+        let diff_path = tmp.path().join("copy.patch");
+        std::fs::write(
+            &diff_path,
+            "diff --git a/missing.rs b/dst.rs\n\
+             similarity index 100%\n\
+             copy from missing.rs\n\
+             copy to dst.rs\n",
+        )
+        .unwrap();
+        let mut global = GlobalFlags::test_with_cwd(tmp.path());
+        global.apply = true;
+        let code = run(
+            PatchArgs {
+                action: PatchAction::Merge {
+                    file: Some(diff_path.to_string_lossy().into_owned()),
+                    stdin: false,
+                    allow_conflicts: false,
+                },
+                write: Default::default(),
+            },
+            &global,
+        )
+        .unwrap();
+        assert_eq!(code, exit::FAILURE);
+        assert!(!tmp.path().join("dst.rs").exists());
+
+        let rename_path = tmp.path().join("rename.patch");
+        std::fs::write(
+            &rename_path,
+            "diff --git a/missing.rs b/renamed.rs\n\
+             similarity index 100%\n\
+             rename from missing.rs\n\
+             rename to renamed.rs\n",
+        )
+        .unwrap();
+        let code = run(
+            PatchArgs {
+                action: PatchAction::Merge {
+                    file: Some(rename_path.to_string_lossy().into_owned()),
+                    stdin: false,
+                    allow_conflicts: false,
+                },
+                write: Default::default(),
+            },
+            &global,
+        )
+        .unwrap();
+        assert_eq!(code, exit::FAILURE);
+        assert!(!tmp.path().join("renamed.rs").exists());
+
+        std::fs::write(tmp.path().join("src.rs"), "keep\n").unwrap();
+        let live = tmp.path().join("live.patch");
+        std::fs::write(
+            &live,
+            "diff --git a/src.rs b/copied.rs\n\
+             similarity index 100%\n\
+             copy from src.rs\n\
+             copy to copied.rs\n",
+        )
+        .unwrap();
+        let code = run(
+            PatchArgs {
+                action: PatchAction::Merge {
+                    file: Some(live.to_string_lossy().into_owned()),
+                    stdin: false,
+                    allow_conflicts: false,
+                },
+                write: Default::default(),
+            },
+            &global,
+        )
+        .unwrap();
+        assert_eq!(code, exit::SUCCESS);
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("copied.rs")).unwrap(),
+            "keep\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("src.rs")).unwrap(),
+            "keep\n"
+        );
     }
 
     #[cfg(unix)]

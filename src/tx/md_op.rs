@@ -10,8 +10,7 @@ fn resolve_md_path(tx: &TxState<'_>, path: &str) -> anyhow::Result<std::path::Pa
     let joined = tx.cwd.join(path);
     // Collapse `..` after a directory symlink before the read. A lexical
     // decoy must not be edited and then written onto the resolved file.
-    crate::containment::path_for_io_entry(&joined)
-        .map_err(|err| anyhow::anyhow!("failed to resolve path {path}: {err}"))
+    super::execute::resolve_io_entry(&joined, path)
 }
 
 /// Apply a markdown heading operation (read file, transform, write back).
