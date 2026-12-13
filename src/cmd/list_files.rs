@@ -76,6 +76,9 @@ pub(crate) fn collect_list_files(
         Some(cwd),
         max_depth,
     )?;
+    // An empty --files-from list is not an empty tree. Do not report
+    // ok/count 0 for a scan that never walked (same rule as status, #1796).
+    crate::files::ensure_files_from_nonempty(global, &paths)?;
 
     // Include globs are applied by callers of collect_file_paths_opts (search,
     // replace, tidy), not inside the collector — mirror that here (#2076).
@@ -486,5 +489,32 @@ mod tests {
         )
         .unwrap();
         assert_eq!(code, exit::FAILURE);
+    }
+
+    #[test]
+    fn run_empty_files_from_is_invalid_input() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+        fs::write(dir.path().join("empty.txt"), "").unwrap();
+        let global = GlobalFlags {
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            files_from: Some("empty.txt".into()),
+            ..GlobalFlags::default()
+        };
+        let err = run(
+            ListFilesArgs {
+                paths: vec![],
+                max_results: 0,
+                max_depth: None,
+                include_hidden: false,
+            },
+            &global,
+        )
+        .unwrap_err();
+        assert_eq!(
+            crate::exit::classify_typed_error(&err).map(|(kind, _)| kind),
+            Some("invalid_input"),
+            "empty --files-from must be invalid_input, not an empty inventory: {err:#}"
+        );
     }
 }

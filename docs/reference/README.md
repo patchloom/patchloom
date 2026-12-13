@@ -371,7 +371,7 @@ These are the main entry points. If you are deciding between commands, start her
 
 - **What it does:** Lists files under one or more roots using the same ignore, `--exclude`, and `--glob` rules as `search`. Caps results (`--max-results`, default 500) and reports `truncated` / `total_matched` when capped. `--max-depth` prunes the walk at each root. `--include-hidden` includes dotfiles (still never walks `.git` / `.patchloom`). `--json` / `--jsonl` emit the same report shape as MCP `list_files`.
 - **Use when:** An agent needs a bounded directory inventory without a second filesystem MCP, or a human wants the same ignore-aware listing as MCP `list_files`.
-- **Failure behavior:** A missing explicit root exits `1` with `error_kind: "not_found"`. Empty or whitespace-only paths and `--max-depth 0` exit `1` with `error_kind: "invalid_input"`.
+- **Failure behavior:** A missing explicit root exits `1` with `error_kind: "not_found"`. Empty or whitespace-only paths, `--max-depth 0`, and an empty `--files-from` list exit `1` with `error_kind: "invalid_input"`. An empty list is not an empty directory.
 - **Related:** `search`, `status`
 
 <!-- ref:command:read -->
