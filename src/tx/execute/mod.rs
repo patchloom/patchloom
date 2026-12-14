@@ -150,7 +150,7 @@ pub(crate) fn read_file_content<'a>(
             // so read directly without double-joining (#385).
             let display = entry.key().display().to_string();
             let content = crate::files::load_text_strict(entry.key(), &display)?;
-            existed_before.insert(entry.key().to_path_buf());
+            existed_before.insert(entry.key().clone());
             Ok(&entry.insert((content.clone(), content)).1)
         }
     }
