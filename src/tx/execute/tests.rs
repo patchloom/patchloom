@@ -2207,6 +2207,55 @@ fn dotdot_then_plain_name_share_one_pending_buffer() {
 }
 
 #[test]
+fn create_dotdot_then_plain_edit_shares_one_buffer() {
+    let real = TempDir::new().unwrap();
+    let proj = real.path().join("proj");
+    let nested = proj.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    let sub = proj.join("sub");
+    if !try_symlink_dir(&nested, &sub) {
+        return;
+    }
+    let link_dir = TempDir::new().unwrap();
+    let cwd = link_dir.path().join("cwd");
+    if !try_symlink_dir(&proj, &cwd) {
+        return;
+    }
+    assert!(
+        !proj.join("new.txt").exists(),
+        "new.txt must not exist before the plan"
+    );
+
+    let mut created = TxStateFixture::new();
+    {
+        let mut tx = created.state(&cwd);
+        execute_file_op(
+            &Operation::FileCreate {
+                path: "sub/../new.txt".into(),
+                content: "one".into(),
+                force: None,
+            },
+            &mut tx,
+        )
+        .expect("create through dotdot");
+        execute_replace_op(&literal_replace("new.txt", "one", "two"), &mut tx)
+            .expect("plain replace after create");
+    }
+    assert_eq!(
+        created.pending.len(),
+        1,
+        "dotdot create and plain name must share one pending entry: {:?}",
+        created.pending
+    );
+    let body = created
+        .pending
+        .values()
+        .next()
+        .map(|(_, current)| current.as_str());
+    assert_eq!(body, Some("two"), "{:?}", created.pending);
+}
+
+#[test]
 fn read_after_dotdot_replace_uses_pending_body() {
     let real = TempDir::new().unwrap();
     let proj = real.path().join("proj");
