@@ -558,26 +558,20 @@ pub(crate) fn get_doc_root<'a>(
     // Pending text already aliases them. The cache must use that same key
     // or flush writes both bodies onto one pending entry and the second
     // body replaces the first.
-    let lookup_key = same_file_pending_key(pending, &resolved);
-    if !doc_cache.contains_key(&lookup_key) {
+    let store_key = same_file_pending_key(pending, &resolved);
+    if let std::collections::hash_map::Entry::Vacant(slot) = doc_cache.entry(store_key) {
         let content = read_file_content(pending, existed_before, &resolved)
             .map_err(path_err(path))?
             .to_owned();
-        let store_key = same_file_pending_key(pending, &resolved);
-        if !doc_cache.contains_key(&store_key) {
-            let format = detect_format(path).map_err(path_err(path))?;
-            let root = parse_doc(&content, &format).map_err(path_err(path))?;
-            let old_value = root.clone();
-            doc_cache.insert(
-                store_key,
-                CachedDoc {
-                    value: root,
-                    format,
-                    original_text: content,
-                    old_value,
-                },
-            );
-        }
+        let format = detect_format(path).map_err(path_err(path))?;
+        let root = parse_doc(&content, &format).map_err(path_err(path))?;
+        let old_value = root.clone();
+        slot.insert(CachedDoc {
+            value: root,
+            format,
+            original_text: content,
+            old_value,
+        });
     }
     let cache_key = same_file_pending_key(pending, &resolved);
     Ok(&mut doc_cache
