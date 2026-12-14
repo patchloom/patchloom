@@ -94,12 +94,17 @@ pub enum CharsetMode {
 ///
 /// Not a plan schema field. Commit and rollback receive a path map of this
 /// type. Callers that did not decode a BOM leave the map empty and write UTF-8.
+/// Only `cli` tidy constructs a value. The `files` embedder build still
+/// names the type on the commit signature, so this build allows the unused
+/// variants.
+#[cfg_attr(not(feature = "cli"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Utf16Endian {
     Le,
     Be,
 }
 
+#[cfg_attr(not(feature = "cli"), allow(dead_code))]
 impl Utf16Endian {
     pub(crate) fn name(self) -> &'static str {
         match self {
