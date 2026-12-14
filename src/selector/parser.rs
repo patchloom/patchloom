@@ -1,3 +1,5 @@
+//! size-waiver: selector predicate grammar #2835
+
 /// A selector is a sequence of segments that navigate through a JSON value tree.
 pub type Selector = Vec<Segment>;
 
