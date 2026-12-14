@@ -202,6 +202,162 @@ fn read_and_probe_alias_of_soft_binary_is_not_text() {
     assert!(!pending.contains_key(&plain));
 }
 
+/// Hold `path` so a later read fails. Unix clears mode bits. Windows keeps
+/// an exclusive share-none handle. `None` on Unix is success, not a skip.
+fn hold_unreadable(path: &std::path::Path) -> Option<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        None
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .ok()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+fn restore_mode_644(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+/// A real open failure on another spelling is invalid_input, not success.
+#[test]
+fn read_and_probe_alias_unreadable_is_hard_err() {
+    let real = TempDir::new().unwrap();
+    let proj = real.path().join("proj");
+    let nested = proj.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    let disk = proj.join("inside.txt");
+    std::fs::write(&disk, "hello").unwrap();
+    if !try_symlink_dir(&nested, &proj.join("sub")) {
+        return;
+    }
+    let link_dir = TempDir::new().unwrap();
+    let cwd = link_dir.path().join("cwd");
+    if !try_symlink_dir(&proj, &cwd) {
+        return;
+    }
+    let via_dotdot =
+        crate::containment::path_for_io_entry(&cwd.join("sub").join("..").join("inside.txt"))
+            .unwrap();
+    let plain = cwd.join("inside.txt");
+    assert_ne!(via_dotdot, plain);
+    assert_eq!(
+        crate::containment::safe_canonicalize(&via_dotdot).unwrap(),
+        crate::containment::safe_canonicalize(&plain).unwrap()
+    );
+
+    let mut pending = HashMap::new();
+    let mut existed = HashSet::new();
+    pending.insert(
+        via_dotdot.clone(),
+        ("hello".to_string(), "hello".to_string()),
+    );
+
+    let hold = hold_unreadable(&plain);
+    if std::fs::read(&plain).is_ok() {
+        drop(hold);
+        restore_mode_644(&plain);
+        return;
+    }
+
+    let err = read_and_probe(&mut pending, &mut existed, &plain).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        crate::exit::is_invalid_input(&err),
+        "unreadable alias must be invalid_input, got {err:#}"
+    );
+    assert!(msg.contains("failed to read"), "{msg}");
+    assert!(msg.contains("inside.txt"), "{msg}");
+    assert!(
+        msg.contains("Permission")
+            || msg.contains("os error")
+            || msg.contains("denied")
+            || msg.contains("being used"),
+        "OS detail missing from Display: {msg}"
+    );
+    assert!(
+        !crate::exit::is_io_not_found(&err),
+        "a blocked read must not classify as not_found: {err:#}"
+    );
+    assert_eq!(
+        pending
+            .get(&via_dotdot)
+            .map(|(orig, cur)| (orig.as_str(), cur.as_str())),
+        Some(("hello", "hello")),
+        "probe must not replace the pending body"
+    );
+    assert_eq!(pending.len(), 1, "plain must not become a second key");
+    assert!(!pending.contains_key(&plain));
+
+    drop(hold);
+    restore_mode_644(&plain);
+}
+
+/// A leaf that exists only in the plan still shares the pending body.
+#[test]
+fn read_and_probe_alias_missing_keeps_pending() {
+    let real = TempDir::new().unwrap();
+    let proj = real.path().join("proj");
+    let nested = proj.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    if !try_symlink_dir(&nested, &proj.join("sub")) {
+        return;
+    }
+    let link_dir = TempDir::new().unwrap();
+    let cwd = link_dir.path().join("cwd");
+    if !try_symlink_dir(&proj, &cwd) {
+        return;
+    }
+    let via_dotdot =
+        crate::containment::path_for_io_entry(&cwd.join("sub").join("..").join("inside.txt"))
+            .unwrap();
+    let plain = cwd.join("inside.txt");
+    assert_ne!(via_dotdot, plain);
+    assert!(
+        !plain.exists(),
+        "the leaf must exist only under the pending spelling"
+    );
+
+    let mut pending = HashMap::new();
+    let mut existed = HashSet::new();
+    pending.insert(
+        via_dotdot.clone(),
+        ("staged".to_string(), "staged".to_string()),
+    );
+
+    let probed = read_and_probe(&mut pending, &mut existed, &plain).unwrap();
+    assert!(probed, "a staged missing leaf stays text");
+    assert_eq!(
+        pending
+            .get(&via_dotdot)
+            .map(|(orig, cur)| (orig.as_str(), cur.as_str())),
+        Some(("staged", "staged")),
+        "probe must not replace the pending body"
+    );
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert!(!pending.contains_key(&plain));
+}
+
 // ---- update_file_content ----
 
 #[test]

@@ -313,16 +313,30 @@ pub(crate) fn read_and_probe(
     if pending.contains_key(&key) {
         // Exact key: keep the stored body. Do not re-read. A root-relative
         // missing path is NotRegularFile on Windows.
-        // Another spelling may hold an empty soft snapshot. Probe this path.
-        // Text, including "", stays true and the pending body is left as-is.
+        // Another spelling may hold an empty soft snapshot. Probe this path
+        // without replacing that body. Text, including "", stays true.
+        // try_read_text_file reports a missing leaf and a real open failure
+        // as the same Unreadable. NotFound keeps the staged body. Any other
+        // read error is invalid_input and keeps the OS text.
         if key != path {
             return match crate::files::try_read_text_file(path) {
+                Ok(_) => Ok(true),
                 Err(
                     crate::files::SoftTextSkip::Binary
                     | crate::files::SoftTextSkip::InvalidUtf8
                     | crate::files::SoftTextSkip::NotRegularFile,
                 ) => Ok(false),
-                Ok(_) | Err(crate::files::SoftTextSkip::Unreadable) => Ok(true),
+                Err(crate::files::SoftTextSkip::Unreadable) => {
+                    if let Err(e) = std::fs::read(path)
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        return Err(crate::exit::InvalidInputError {
+                            msg: format!("failed to read {}: {e}", path.display()),
+                        }
+                        .into());
+                    }
+                    Ok(true)
+                }
             };
         }
         return Ok(true);
