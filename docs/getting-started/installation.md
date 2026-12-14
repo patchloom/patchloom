@@ -206,7 +206,7 @@ To add AST support without CLI/MCP (LLM agent embedders typically use
 patchloom = { version = "0.37.12", default-features = false, features = ["ast", "files"] } <!-- x-release-please-version -->
 ```
 
-With `ast`, 0.32 pulls `tree-sitter` 0.27 (`links = "tree-sitter"`). Cargo
+With `ast`, 0.32 pulls `tree-sitter` 0.27.3 (`links = "tree-sitter"`). Cargo
 allows only one crate with that `links` key. Bump `tree-sitter-highlight`
 (or any other `links = "tree-sitter"` crate) to 0.27 in the same lock
 update. See [Embedder host](embedder-host.md).
