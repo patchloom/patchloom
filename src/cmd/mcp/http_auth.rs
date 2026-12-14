@@ -27,12 +27,13 @@ pub(crate) fn resolve_bearer_token(
 /// Empty or all-whitespace is `invalid_input`, not "no token".
 #[cfg(feature = "mcp-http")]
 pub(crate) fn normalize_bearer_token(raw: String) -> Result<String, InvalidInputError> {
-    if raw.trim().is_empty() {
+    let token = raw.trim();
+    if token.is_empty() {
         return Err(InvalidInputError {
             msg: "bearer token is empty or whitespace".to_string(),
         });
     }
-    Ok(raw)
+    Ok(token.to_string())
 }
 
 /// SHA-256 of the token. Callers compare the 32 bytes, not the secret.

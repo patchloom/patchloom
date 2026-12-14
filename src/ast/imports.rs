@@ -479,14 +479,22 @@ fn names_already_present(
 }
 
 /// Block comments and unbalanced delimiters fall back to full-text equality.
+///
+/// Line comments are removed first. A `{` or `"` inside `//` or `#` must not
+/// make a real import look unbalanced.
 fn import_keys(import: &str, lang: Language) -> Option<Vec<ImportKey>> {
-    if import.contains("/*") || import.contains("*/") || !delimiters_balanced(import) {
+    let stripped = match lang {
+        Language::Python => strip_python_comments(import),
+        Language::Rust | Language::Go => strip_line_comments(import),
+        _ => return None,
+    };
+    if stripped.contains("/*") || stripped.contains("*/") || !delimiters_balanced(&stripped) {
         return None;
     }
     match lang {
-        Language::Rust => rust_use_keys(import),
-        Language::Go => go_import_keys(import),
-        Language::Python => python_import_keys(import),
+        Language::Rust => rust_use_keys(&stripped),
+        Language::Go => go_import_keys(&stripped),
+        Language::Python => python_import_keys(&stripped),
         _ => None,
     }
 }
@@ -1683,6 +1691,18 @@ mod tests {
         let result = add_imports(source, &["use std::io".into()], Language::Rust);
         assert_eq!(result.added, 1);
         assert!(result.content.contains("use std::io;"));
+    }
+
+    #[test]
+    fn add_import_skips_name_when_comment_has_a_quote() {
+        let source = "use std::collections::{\n    HashMap, // {\n    HashSet,\n};\n";
+        let result = add_imports(
+            source,
+            &["use std::collections::HashMap".into()],
+            Language::Rust,
+        );
+        assert_eq!(result.added, 0);
+        assert_eq!(result.content, source);
     }
 
     #[test]

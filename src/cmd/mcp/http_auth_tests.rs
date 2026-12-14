@@ -187,6 +187,18 @@ async fn mcp_http_without_token_still_reaches_handler() {
 }
 
 #[test]
+fn bearer_token_trim_matches_header_credential() {
+    let stored = super::resolve_bearer_token(Some(" secret \n".to_string()), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored, "secret");
+    assert!(super::bearer_matches(
+        "secret",
+        &super::bearer_digest(&stored)
+    ));
+}
+
+#[test]
 fn empty_bearer_is_invalid_input() {
     for raw in ["", "   ", "\t"] {
         let err = super::resolve_bearer_token(Some(raw.to_string()), None).unwrap_err();
