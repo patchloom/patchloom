@@ -465,13 +465,14 @@ Patchloom can be used as a Rust library (disable default `cli` feature for small
 - **Notable flags:**
   - `--log <path>`: Log tool calls to a JSONL file (also settable via `PATCHLOOM_MCP_LOG` env var).
   - `--http`: Use Streamable HTTP transport instead of stdio.
-  - `--host <addr>` (default: `127.0.0.1`): Bind address (requires `--http`). Non-loopback binds require `--allow-unauthenticated`.
+  - `--host <addr>` (default: `127.0.0.1`): Bind address (requires `--http`). Non-loopback binds require `--bearer-token` or `--allow-unauthenticated`.
   - `--port <port>` (default: `8080`): Bind port (requires `--http`).
-  - `--allow-unauthenticated`: Permit HTTP on a non-loopback bind. Streamable HTTP has no token.
+  - `--bearer-token <token>`: Require `Authorization: Bearer` on Streamable HTTP (requires `--http`). When the flag is omitted, `PATCHLOOM_MCP_BEARER_TOKEN` is used. The flag wins and does not read the environment. A non-loopback bind may use this instead of `--allow-unauthenticated`. TLS does not replace the token.
+  - `--allow-unauthenticated`: Permit HTTP on a non-loopback bind with no token. Does not turn off `--bearer-token` when both are set.
   - `--allowed-host <name>`: Extra Host header name or IP to accept (requires `--http`; repeatable). The Host allowlist stays on for non-loopback binds. Defaults are `localhost`, `127.0.0.1`, and `::1`.
   - `--tls-cert <path>` / `--tls-key <path>`: TLS certificate and key PEM files for HTTPS (requires `--http`; both must be provided together).
 - **Environment:** `PATCHLOOM_MCP_SURFACE=core|full` (env only; no CLI flag). Unset or `full` keeps the full inventory (product default). `core` registers the 12-tool pack for small agents. See [README.md](../../README.md) (MCP / coding agents).
-- **Failure behavior:** Invalid bind address, TLS config, or unauthenticated non-loopback `--host` without `--allow-unauthenticated` fails startup with `error_kind: "invalid_input"` when surfaced through typed error paths.
+- **Failure behavior:** Invalid bind address, TLS config, an empty, whitespace, or non-UTF-8 bearer token, or an unauthenticated non-loopback `--host` without `--bearer-token` or `--allow-unauthenticated` fails startup with `error_kind: "invalid_input"` and does not listen.
 - **Prefer instead:** Use the CLI directly when the agent does not support MCP, or when patchloom is invoked from scripts and CI.
 - **Related:** `batch`, `tx`
 

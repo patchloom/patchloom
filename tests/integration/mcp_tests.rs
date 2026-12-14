@@ -325,6 +325,7 @@ fn test_mcp_http_non_loopback_refused_without_allow_flag() {
     }
     let output = Command::cargo_bin("patchloom")
         .unwrap()
+        .env_remove("PATCHLOOM_MCP_BEARER_TOKEN")
         .args(["--json", "mcp-server", "--http", "--host", "0.0.0.0"])
         .output()
         .unwrap();
@@ -364,6 +365,7 @@ async fn test_mcp_http_loopback_starts_without_allow_flag() {
     let dir = TempDir::new().unwrap();
     let bin = assert_cmd::cargo::cargo_bin("patchloom");
     let mut child = tokio::process::Command::new(&bin)
+        .env_remove("PATCHLOOM_MCP_BEARER_TOKEN")
         .args(["mcp-server", "--http", "--host", "127.0.0.1", "--port", "0"])
         .current_dir(dir.path())
         .stderr(std::process::Stdio::piped())
@@ -399,6 +401,7 @@ async fn test_mcp_http_quiet_suppresses_banner() {
     let dir = TempDir::new().unwrap();
     let bin = assert_cmd::cargo::cargo_bin("patchloom");
     let mut child = tokio::process::Command::new(&bin)
+        .env_remove("PATCHLOOM_MCP_BEARER_TOKEN")
         .args([
             "--quiet",
             "mcp-server",
@@ -454,6 +457,7 @@ fn test_mcp_http_bind_failure_is_invalid_input_json() {
     let port = holder.local_addr().expect("local_addr").port();
     let output = Command::cargo_bin("patchloom")
         .unwrap()
+        .env_remove("PATCHLOOM_MCP_BEARER_TOKEN")
         .args([
             "--json",
             "mcp-server",
@@ -500,8 +504,10 @@ fn test_mcp_setup_does_not_advertise_bare_all_interfaces_http() {
         // Command examples only. Prose may mention 0.0.0.0 to warn against it.
         if trimmed.starts_with("patchloom ") && trimmed.contains("--host 0.0.0.0") {
             assert!(
-                trimmed.contains("--allow-unauthenticated") || trimmed.ends_with('\\'),
-                "0.0.0.0 command must include --allow-unauthenticated (or continue to a line that does): {trimmed}"
+                trimmed.contains("--allow-unauthenticated")
+                    || trimmed.contains("--bearer-token")
+                    || trimmed.ends_with('\\'),
+                "0.0.0.0 command must include --allow-unauthenticated or --bearer-token (or continue): {trimmed}"
             );
         }
     }
@@ -513,6 +519,23 @@ fn test_mcp_setup_does_not_advertise_bare_all_interfaces_http() {
         window.contains("--allow-unauthenticated"),
         "0.0.0.0 command example must include --allow-unauthenticated nearby"
     );
+    assert!(
+        doc.lines().any(|line| {
+            let trimmed = line.trim();
+            trimmed.contains("--host 0.0.0.0")
+                && trimmed.contains("--bearer-token")
+                && trimmed.contains("--allowed-host")
+        }),
+        "mcp-setup must keep an all-interfaces bearer example with --allowed-host"
+    );
+    assert!(
+        doc.contains("Authorization: Bearer"),
+        "mcp-setup must document Authorization: Bearer"
+    );
+    assert!(
+        !doc.contains("There is no bearer token"),
+        "mcp-setup must not say there is no bearer token"
+    );
 }
 
 #[cfg(feature = "mcp-http")]
@@ -523,6 +546,7 @@ fn test_mcp_http_tls_cert_requires_tls_key() {
     }
     Command::cargo_bin("patchloom")
         .unwrap()
+        .env_remove("PATCHLOOM_MCP_BEARER_TOKEN")
         .args(["mcp-server", "--http", "--tls-cert", "cert.pem"])
         .assert()
         .failure()
@@ -537,6 +561,7 @@ fn test_mcp_http_tls_key_requires_tls_cert() {
     }
     Command::cargo_bin("patchloom")
         .unwrap()
+        .env_remove("PATCHLOOM_MCP_BEARER_TOKEN")
         .args(["mcp-server", "--http", "--tls-key", "key.pem"])
         .assert()
         .failure()
@@ -555,6 +580,7 @@ fn test_mcp_http_invalid_tls_cert_fails_with_error() {
     fs::write(dir.path().join("bad-key.pem"), "not a key\n").unwrap();
     Command::cargo_bin("patchloom")
         .unwrap()
+        .env_remove("PATCHLOOM_MCP_BEARER_TOKEN")
         .args([
             "mcp-server",
             "--http",
@@ -595,6 +621,7 @@ async fn test_mcp_https_search_files_round_trip() {
 
     let bin = assert_cmd::cargo::cargo_bin("patchloom");
     let mut child = tokio::process::Command::new(&bin)
+        .env_remove("PATCHLOOM_MCP_BEARER_TOKEN")
         .args([
             "mcp-server",
             "--http",
@@ -701,4 +728,125 @@ async fn test_mcp_https_search_files_round_trip() {
 
     client.cancel().await.unwrap();
     child.kill().await.ok();
+}
+
+/// Env token on loopback: missing `Authorization` is 401, and the right
+/// bearer still reaches the MCP Accept check. `--allow-unauthenticated`
+/// does not remove the layer.
+#[cfg(feature = "mcp-http")]
+#[tokio::test]
+async fn test_mcp_http_bearer_smoke() {
+    if !has_mcp_http_support() {
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let bin = assert_cmd::cargo::cargo_bin("patchloom");
+    let mut child = tokio::process::Command::new(&bin)
+        .args([
+            "mcp-server",
+            "--http",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--allow-unauthenticated",
+        ])
+        .env("PATCHLOOM_MCP_BEARER_TOKEN", "smoke-token")
+        .current_dir(dir.path())
+        .stderr(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .expect("failed to spawn mcp-server --http bearer smoke");
+
+    let stderr = child.stderr.take().unwrap();
+    let mut reader = tokio::io::BufReader::new(stderr);
+    let mut line = String::new();
+    tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line)
+        .await
+        .expect("failed to read bearer HTTP banner");
+    let url = line.trim().rsplit("on ").next().unwrap_or("");
+    let hostport = url
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap_or("");
+    let addr: std::net::SocketAddr = hostport
+        .parse()
+        .unwrap_or_else(|_| panic!("banner socket: {line}"));
+
+    let missing = mcp_http_exchange(
+        &addr,
+        "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let missing_text = String::from_utf8_lossy(&missing);
+    assert!(
+        missing_text.starts_with("HTTP/1.1 401"),
+        "env bearer must reject a request with no Authorization: {missing_text}"
+    );
+    assert!(
+        missing_text.contains("Bearer realm=\"patchloom\""),
+        "401 must challenge bearer: {missing_text}"
+    );
+    assert!(
+        !missing_text.contains("smoke-token"),
+        "401 must not contain the token"
+    );
+
+    let accepted = mcp_http_exchange(
+        &addr,
+        "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer smoke-token\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let accepted_text = String::from_utf8_lossy(&accepted);
+    assert!(
+        accepted_text.starts_with("HTTP/1.1 406"),
+        "right bearer must reach the handler, got {accepted_text}"
+    );
+
+    child.kill().await.ok();
+}
+
+/// A blank `--bearer-token` is `invalid_input` and does not listen.
+#[cfg(feature = "mcp-http")]
+#[test]
+fn test_mcp_http_blank_bearer_is_invalid_input() {
+    if !has_mcp_http_support() {
+        return;
+    }
+    let output = Command::cargo_bin("patchloom")
+        .unwrap()
+        .env_remove("PATCHLOOM_MCP_BEARER_TOKEN")
+        .args(["--json", "mcp-server", "--http", "--bearer-token", "   "])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "blank bearer must fail");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = format!("{stdout}{stderr}");
+    assert!(
+        !combined.contains("listening"),
+        "blank bearer must not listen: {combined}"
+    );
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
+        panic!("expected JSON invalid_input: {e}; stdout={stdout} stderr={stderr}")
+    });
+    assert_eq!(v["error_kind"], "invalid_input", "{v}");
+}
+
+#[cfg(feature = "mcp-http")]
+async fn mcp_http_exchange(addr: &std::net::SocketAddr, request: &str) -> Vec<u8> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(*addr)
+        .await
+        .expect("connect");
+    stream.write_all(request.as_bytes()).await.expect("write");
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        stream.read_to_end(&mut buf),
+    )
+    .await;
+    buf
 }

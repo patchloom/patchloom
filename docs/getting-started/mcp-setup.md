@@ -543,7 +543,9 @@ Each individual tool validates every path before execution.
 
 By default, the MCP server uses stdio transport (ideal for local IDE/agent integration). With `--http`, the server switches to Streamable HTTP transport, allowing remote MCP clients to connect over the network.
 
-Streamable HTTP has no authentication and no token. The default bind is loopback (`127.0.0.1`). Binding a non-loopback address (`0.0.0.0`, a LAN IP, or a public IP) is refused unless you pass `--allow-unauthenticated`.
+The default bind is loopback (`127.0.0.1`). Loopback with no token still starts. Binding a non-loopback address (`0.0.0.0`, a LAN IP, or a public IP) is refused unless you pass `--bearer-token` or `--allow-unauthenticated`.
+
+`--bearer-token` requires `Authorization: Bearer` on every request. When the flag is omitted, `PATCHLOOM_MCP_BEARER_TOKEN` supplies the token. The flag wins and does not read the environment. TLS does not replace the token.
 
 The Host allowlist stays on for every bind, including non-loopback. Defaults are `localhost`, `127.0.0.1`, and `::1`. A specific bind IP is added automatically. Use `--allowed-host` (repeatable) to add the hostname or IP clients send in the Host header. Binding `0.0.0.0` does not accept every Host value.
 
@@ -562,7 +564,7 @@ patchloom mcp-server --http --host 127.0.0.1
 
 The MCP endpoint is served at `/mcp` (e.g., `http://127.0.0.1:8080/mcp`).
 
-Do not copy-paste `--host 0.0.0.0` as a default. All-interfaces HTTP is unauthenticated (there is no token) and requires an explicit opt-in:
+Do not copy-paste `--host 0.0.0.0` as a default. All-interfaces HTTP with no token requires an explicit opt-in:
 
 ```bash
 # All interfaces: unauthenticated, opt-in required
@@ -570,11 +572,14 @@ patchloom mcp-server --http --host 0.0.0.0 --allow-unauthenticated
 
 # Add the hostname or IP clients send (Host allowlist stays on)
 patchloom mcp-server --http --host 192.168.0.10 --allow-unauthenticated --allowed-host mcp.internal
+
+# All interfaces with a bearer token (Host allowlist stays on)
+patchloom mcp-server --http --host 0.0.0.0 --bearer-token "$TOKEN" --allowed-host mcp.internal
 ```
 
 ### HTTPS with native TLS
 
-TLS encrypts the connection but still does not authenticate clients. Non-loopback binds still need `--allow-unauthenticated`. There is no bearer token.
+TLS encrypts the connection. It does not replace the token. When `--bearer-token` is set, the client sends `Authorization: Bearer`. A non-loopback bind still needs `--bearer-token` or `--allow-unauthenticated`.
 
 ```bash
 patchloom mcp-server --http --host 0.0.0.0 --port 443 \
@@ -588,9 +593,10 @@ Both `--tls-cert` and `--tls-key` must be provided together. The server uses rus
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--http` | off | Use Streamable HTTP transport instead of stdio |
-| `--host` | `127.0.0.1` | Bind address (requires `--http`). Non-loopback binds require `--allow-unauthenticated` |
+| `--host` | `127.0.0.1` | Bind address (requires `--http`). Non-loopback binds require `--bearer-token` or `--allow-unauthenticated` |
 | `--port` | `8080` | Bind port (requires `--http`). Use `0` for an OS-assigned ephemeral port (printed in the startup banner) |
-| `--allow-unauthenticated` | off | Permit HTTP on a non-loopback bind. Streamable HTTP has no token or other client auth |
+| `--bearer-token` | none | Require `Authorization: Bearer` (requires `--http`). `PATCHLOOM_MCP_BEARER_TOKEN` is used when the flag is omitted. The flag wins. TLS does not replace the token. An empty token is rejected before listen |
+| `--allow-unauthenticated` | off | Permit a non-loopback bind with no token. Does not turn off `--bearer-token` when both are set |
 | `--allowed-host` | none (repeatable) | Extra Host header name or IP to accept (requires `--http`). Defaults stay `localhost`, `127.0.0.1`, and `::1`. The allowlist is never disabled. |
 | `--tls-cert` | none | TLS certificate PEM file; enables HTTPS (requires `--http` and `--tls-key`) |
 | `--tls-key` | none | TLS private key PEM file (requires `--http` and `--tls-cert`) |
@@ -603,8 +609,13 @@ Use any MCP client that supports Streamable HTTP transport. Example with the `rm
 // Requires `rmcp` 3.x with client + HTTP transport features (see crates.io).
 use rmcp::ServiceExt;
 use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 
-let transport = StreamableHttpClientTransport::from_uri("http://localhost:8080/mcp");
+// `auth_header` is the token only. The client adds the Bearer scheme.
+let token = "server-token";
+let transport = StreamableHttpClientTransport::from_config(
+    StreamableHttpClientTransportConfig::with_uri("http://127.0.0.1:8080/mcp").auth_header(token),
+);
 let client = ().serve(transport).await?;
 // Negotiate initialize; tool calls go through client.peer().call_tool(...).
 ```
