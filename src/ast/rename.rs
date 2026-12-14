@@ -89,7 +89,9 @@ pub(crate) fn try_rename_in_source(
         }
         Err(ParseFailure::NoGrammar) => return Ok(None),
     };
-    Ok(Some(rename_in_tree(source, &tree, old_name, new_name)))
+    Ok(Some(rename_in_tree(
+        source, &tree, old_name, new_name, lang,
+    )))
 }
 
 /// Like [`try_rename_in_source`] using a pre-parsed tree (tx tree cache).
@@ -98,18 +100,26 @@ pub(crate) fn rename_in_tree(
     tree: &tree_sitter_lib::Tree,
     old_name: &str,
     new_name: &str,
+    lang: Language,
 ) -> RenameResult {
     // Collect byte ranges to replace (in reverse order for offset stability)
     let mut replacements = Vec::new();
-    collect_rename_nodes(tree.root_node(), source, old_name, &mut replacements);
+    collect_rename_nodes(
+        tree.root_node(),
+        source,
+        old_name,
+        new_name,
+        lang,
+        &mut replacements,
+    );
 
     // Sort by start byte descending so we can replace from end to start
-    replacements.sort_by_key(|&(start, _)| std::cmp::Reverse(start));
+    replacements.sort_by_key(|(start, _, _)| std::cmp::Reverse(*start));
 
     let replacements_count = replacements.len();
     let mut result = source.to_string();
-    for (start, end) in &replacements {
-        result.replace_range(*start..*end, new_name);
+    for (start, end, text) in &replacements {
+        result.replace_range(*start..*end, text);
     }
 
     RenameResult {
@@ -184,11 +194,31 @@ fn collect_rename_nodes(
     node: tree_sitter_lib::Node,
     source: &str,
     old_name: &str,
-    results: &mut Vec<(usize, usize)>,
+    new_name: &str,
+    lang: Language,
+    results: &mut Vec<(usize, usize, String)>,
 ) {
     // Skip string/comment subtrees entirely
     if SKIP_KINDS.contains(&node.kind()) {
         return;
+    }
+
+    // CSS class selectors are `class_name` nodes (`button`), not the leading dot.
+    // Match that text exactly so `.button` does not rewrite `.button-icon`.
+    if lang == Language::Css
+        && node.kind() == "class_name"
+        && let Ok(text) = node.utf8_text(source.as_bytes())
+    {
+        let needle = old_name.strip_prefix('.').unwrap_or(old_name);
+        if text == needle {
+            let replacement = if old_name.starts_with('.') {
+                new_name.strip_prefix('.').unwrap_or(new_name)
+            } else {
+                new_name
+            };
+            results.push((node.start_byte(), node.end_byte(), replacement.to_string()));
+            return;
+        }
     }
 
     // Check if this is a matching identifier node
@@ -196,7 +226,7 @@ fn collect_rename_nodes(
         && let Ok(text) = node.utf8_text(source.as_bytes())
         && text == old_name
     {
-        results.push((node.start_byte(), node.end_byte()));
+        results.push((node.start_byte(), node.end_byte(), new_name.to_string()));
         return; // Leaf node, no children to visit
     }
 
@@ -204,7 +234,7 @@ fn collect_rename_nodes(
     let mut cursor = node.walk();
     if cursor.goto_first_child() {
         loop {
-            collect_rename_nodes(cursor.node(), source, old_name, results);
+            collect_rename_nodes(cursor.node(), source, old_name, new_name, lang, results);
             if !cursor.goto_next_sibling() {
                 break;
             }

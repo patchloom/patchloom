@@ -1,7 +1,7 @@
 //! AST-aware operations using tree-sitter grammars.
 //!
 //! This module provides language detection, source file parsing, symbol
-//! extraction, AST-aware rename, and syntax validation for 20 languages.
+//! extraction, AST-aware rename, and syntax validation for 22 languages.
 //! All functionality is gated on the `ast` feature flag.
 
 pub mod deps;
@@ -73,6 +73,8 @@ pub enum Language {
     C,
     Hcl,
     Xml,
+    Html,
+    Css,
     Protobuf,
     Dockerfile,
     Markdown,
@@ -98,6 +100,8 @@ const LANGUAGE_NAME_ALIASES: &[(&str, Language)] = &[
     ("kotlin", Language::Kotlin),
     ("hcl", Language::Hcl),
     ("terraform", Language::Hcl),
+    ("html", Language::Html),
+    ("css", Language::Css),
     ("protobuf", Language::Protobuf),
     ("dockerfile", Language::Dockerfile),
     ("docker", Language::Dockerfile),
@@ -141,6 +145,9 @@ const LANGUAGE_EXT_ALIASES: &[(&str, Language)] = &[
     ("xsd", Language::Xml),
     ("svg", Language::Xml),
     ("plist", Language::Xml),
+    ("html", Language::Html),
+    ("htm", Language::Html),
+    ("css", Language::Css),
     ("proto", Language::Protobuf),
     ("dockerfile", Language::Dockerfile),
     ("md", Language::Markdown),
@@ -250,6 +257,8 @@ impl std::fmt::Display for Language {
             Self::C => "C",
             Self::Hcl => "HCL",
             Self::Xml => "XML",
+            Self::Html => "HTML",
+            Self::Css => "CSS",
             Self::Protobuf => "Protobuf",
             Self::Dockerfile => "Dockerfile",
             Self::Markdown => "Markdown",
@@ -283,6 +292,8 @@ pub fn ts_language_for(lang: Language) -> Option<tree_sitter_lib::Language> {
         Language::Yaml => Some(tree_sitter_yaml::LANGUAGE.into()),
         Language::Json => Some(tree_sitter_json::LANGUAGE.into()),
         Language::Xml => Some(tree_sitter_xml::LANGUAGE_XML.into()),
+        Language::Html => Some(tree_sitter_html::LANGUAGE.into()),
+        Language::Css => Some(tree_sitter_css::LANGUAGE.into()),
         Language::Protobuf => Some(tree_sitter_proto::LANGUAGE.into()),
         Language::C => Some(tree_sitter_c::LANGUAGE.into()),
         Language::Cpp => Some(tree_sitter_cpp::LANGUAGE.into()),
@@ -733,12 +744,13 @@ mod tests {
         use Language::*;
         let langs = [
             Rust, TypeScript, JavaScript, Python, Go, Java, CSharp, Ruby, Php, Swift, Kotlin, Cpp,
-            C, Hcl, Xml, Protobuf, Dockerfile, Markdown, Toml, Yaml, Json, Shell, Unknown,
+            C, Hcl, Xml, Html, Css, Protobuf, Dockerfile, Markdown, Toml, Yaml, Json, Shell,
+            Unknown,
         ];
         let _exhaust = |l: Language| match l {
             Rust | TypeScript | JavaScript | Python | Go | Java | CSharp | Ruby | Php | Swift
-            | Kotlin | Cpp | C | Hcl | Xml | Protobuf | Dockerfile | Markdown | Toml | Yaml
-            | Json | Shell | Unknown => {}
+            | Kotlin | Cpp | C | Hcl | Xml | Html | Css | Protobuf | Dockerfile | Markdown
+            | Toml | Yaml | Json | Shell | Unknown => {}
         };
         let _ = _exhaust;
         for lang in langs {

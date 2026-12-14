@@ -171,7 +171,7 @@ fn ast_rename_single_file(
     let lang_val = resolve_op_lang(lang_hint, abs)?;
     let rename = match tx.parse_ast_cached(abs, &content, lang_val) {
         Ok((tree, _)) => Ok(Some(crate::ast::rename::rename_in_tree(
-            &content, &tree, old, new,
+            &content, &tree, old, new, lang_val,
         ))),
         Err(crate::ast::ParseFailure::DeadlineExceeded) => Err(crate::exit::ParseTimeoutError {
             msg: format!("parse deadline exceeded for {lang_val}"),

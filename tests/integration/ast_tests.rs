@@ -1252,6 +1252,50 @@ fn test_ast_rename_proto() {
 }
 
 /// Identity rename (old==new) must not claim files_changed or applied.
+/// CSS class rename matches `class_name` text, not a word-boundary regex.
+/// CLI and tx plan (no `lang` field) must both leave `.button-icon` alone.
+#[test]
+#[cfg(feature = "ast")]
+fn test_ast_rename_css_class_leaves_longer_class() {
+    let css = ".button { color: red; }\n.button-icon { color: blue; }\n";
+    let expected = ".btn { color: red; }\n.button-icon { color: blue; }\n";
+
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("file.css");
+    fs::write(&file, css).unwrap();
+    patchloom_in(dir.path())
+        .args([
+            "ast", "rename", "file.css", "--old", ".button", "--new", ".btn", "--apply",
+        ])
+        .assert()
+        .code(0);
+    assert_eq!(fs::read_to_string(&file).unwrap(), expected);
+
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("file.css");
+    fs::write(&file, css).unwrap();
+    let plan = serde_json::json!({
+        "version": 1,
+        "operations": [{
+            "op": "ast.rename",
+            "path": "file.css",
+            "old": ".button",
+            "new": ".btn"
+        }]
+    });
+    assert!(
+        plan["operations"][0].get("lang").is_none(),
+        "tx plan must not set lang"
+    );
+    let plan_file = dir.path().join("plan.json");
+    fs::write(&plan_file, serde_json::to_string(&plan).unwrap()).unwrap();
+    patchloom_in(dir.path())
+        .args(["tx", "plan.json", "--apply"])
+        .assert()
+        .code(0);
+    assert_eq!(fs::read_to_string(&file).unwrap(), expected);
+}
+
 #[test]
 #[cfg(feature = "ast")]
 fn test_ast_rename_identity_json_files_changed_zero() {

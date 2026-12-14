@@ -77,7 +77,7 @@ pub(super) fn handle_ast_list(
                     "Unsupported language: {} (detected from {}). \
                      Supported: Rust, Python, TypeScript, JavaScript, Go, Java, \
                      C#, Ruby, PHP, Swift, Kotlin, C, C++, HCL, XML, Protobuf, \
-                     TOML, YAML, JSON, Shell.",
+                     TOML, YAML, JSON, Shell, HTML, CSS.",
                     lang, p.path,
                 ),
                 None,
@@ -208,7 +208,7 @@ pub(super) fn handle_ast_read(
                 "Unsupported language: {} (detected from {}). \
                  Supported: Rust, Python, TypeScript, JavaScript, Go, Java, \
                  C#, Ruby, PHP, Swift, Kotlin, C, C++, HCL, XML, Protobuf, \
-                 TOML, YAML, JSON, Shell.",
+                 TOML, YAML, JSON, Shell, HTML, CSS.",
                 lang, p.path,
             ),
             None,
@@ -473,7 +473,7 @@ pub(super) fn handle_ast_validate(
                     "Unsupported language: {} (detected from {}). \
                      Supported: Rust, Python, TypeScript, JavaScript, Go, Java, \
                      C#, Ruby, PHP, Swift, Kotlin, C, C++, HCL, XML, Protobuf, \
-                     TOML, YAML, JSON, Shell.",
+                     TOML, YAML, JSON, Shell, HTML, CSS.",
                     lang, p.path,
                 ),
                 None,

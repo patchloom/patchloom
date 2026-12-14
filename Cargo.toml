@@ -46,7 +46,7 @@ mcp-http = [
     "tokio/net",
     "tokio/signal",
 ]
-# AST-aware operations using tree-sitter grammars (20 languages).
+# AST-aware operations using tree-sitter grammars (22 languages).
 ast = [
     "dep:tree-sitter-lib",
     "dep:tree-sitter-language",
@@ -61,6 +61,8 @@ ast = [
     "dep:tree-sitter-yaml",
     "dep:tree-sitter-json",
     "dep:tree-sitter-xml",
+    "dep:tree-sitter-html",
+    "dep:tree-sitter-css",
     "dep:tree-sitter-proto",
     "dep:tree-sitter-c",
     "dep:tree-sitter-cpp",
@@ -116,6 +118,8 @@ tree-sitter-toml-ng = { version = "0.7", optional = true }
 tree-sitter-yaml = { version = "0.7", optional = true }
 tree-sitter-json = { version = "0.24", optional = true }
 tree-sitter-xml = { version = "0.7", optional = true }
+tree-sitter-html = { version = "0.23", optional = true }
+tree-sitter-css = { version = "0.25", optional = true }
 tree-sitter-proto = { version = "0.6", optional = true }
 tree-sitter-c = { version = "0.24", optional = true }
 tree-sitter-cpp = { version = "0.23", optional = true }

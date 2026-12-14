@@ -455,7 +455,7 @@ Successful plan/tx and `batch_replace` JSON includes `match_mode` (`exact`/`fuzz
 
 ## AST-aware operations
 
-Tree-sitter-backed operations that understand code structure (20 languages).
+Tree-sitter-backed operations that understand code structure (22 languages, including HTML and CSS).
 
 ```bash
 # Rename an identifier across a file, skipping strings and comments

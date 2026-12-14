@@ -89,6 +89,8 @@ fn try_extract_symbol(
         Language::Protobuf => extract_proto(node, source)?,
         Language::Shell => extract_bash(node, source)?,
         Language::Ruby => extract_ruby(node, source)?,
+        Language::Html => extract_html(node, source)?,
+        Language::Css => extract_css(node, source)?,
         _ => extract_generic(node, source)?,
     };
 
@@ -463,6 +465,26 @@ fn extract_bash(node: tree_sitter_lib::Node, source: &str) -> Option<(SymbolKind
     }
     let name = child_text_by_kinds(node, &["word", "name", "identifier"], source)?;
     Some((SymbolKind::Function, name.to_string()))
+}
+
+fn extract_html(node: tree_sitter_lib::Node, _source: &str) -> Option<(SymbolKind, String)> {
+    // Grammar node is `script_element`, not `script`.
+    if node.kind() == "script_element" {
+        Some((SymbolKind::Function, "script".to_string()))
+    } else {
+        None
+    }
+}
+
+fn extract_css(node: tree_sitter_lib::Node, source: &str) -> Option<(SymbolKind, String)> {
+    if node.kind() != "rule_set" {
+        return None;
+    }
+    let name = child_text_by_kind(node, "selectors", source)?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    Some((SymbolKind::Class, name.to_string()))
 }
 
 fn extract_ruby(node: tree_sitter_lib::Node, source: &str) -> Option<(SymbolKind, String)> {
