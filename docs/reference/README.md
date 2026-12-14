@@ -1545,7 +1545,7 @@ The operations below are the building blocks inside `operations`.
 
 ### Backup store
 
-Sessions live in the store root (`<store>/<timestamp>`), and a pre-existing `.patchloom/backups` inside that store does not hide them.
+Sessions live in the store root (`<store>/<timestamp>`), and a pre-existing `.patchloom/backups` inside that store does not hide them. The store is visible to Apply on every thread while the guard is alive.
 
 ### Shell command-position for embedders
 

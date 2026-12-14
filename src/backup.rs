@@ -10,10 +10,15 @@
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
+#[cfg(test)]
+use std::sync::Condvar;
+#[cfg(test)]
+use std::sync::LazyLock;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::containment::PathGuard;
 
@@ -27,33 +32,104 @@ const STORE_MARKER: &str = ".patchloom-store";
 /// when the marker matches, so a project root is not scanned by accident.
 const STORE_MARKER_BYTES: &[u8] = b"patchloom-backup-store\n";
 
-thread_local! {
-    static BACKUP_STORE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+struct BackupStoreFrame {
+    id: u64,
+    path: PathBuf,
+    #[cfg(test)]
+    owner: std::thread::ThreadId,
+}
+
+static BACKUP_STORE_IDS: AtomicU64 = AtomicU64::new(1);
+
+// Lock `BACKUP_STORE_GATE`, then this mutex. Never wait while holding this mutex.
+static BACKUP_STORE: Mutex<Vec<BackupStoreFrame>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+static BACKUP_STORE_GATE: LazyLock<Mutex<HashSet<std::thread::ThreadId>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+#[cfg(test)]
+static BACKUP_STORE_GATE_CV: Condvar = Condvar::new();
+
+fn lock_backup_store() -> std::sync::MutexGuard<'static, Vec<BackupStoreFrame>> {
+    BACKUP_STORE.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+#[cfg(test)]
+fn lock_backup_store_gate() -> std::sync::MutexGuard<'static, HashSet<std::thread::ThreadId>> {
+    BACKUP_STORE_GATE
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+}
+
+#[cfg(test)]
+fn wait_backup_store_gate(
+    gate: std::sync::MutexGuard<'static, HashSet<std::thread::ThreadId>>,
+) -> std::sync::MutexGuard<'static, HashSet<std::thread::ThreadId>> {
+    BACKUP_STORE_GATE_CV
+        .wait(gate)
+        .unwrap_or_else(|err| err.into_inner())
 }
 
 /// While this guard is alive, [`BackupSession::new`] writes sessions into
 /// `store` when that directory is outside the project.
+/// The store is visible to Apply on every thread while the guard is alive.
 ///
 /// A store inside the project keeps `<project>/.patchloom/backups`. Bind the
 /// guard for the whole apply (`let _hold = ...`). `let _ =` drops it
 /// immediately. [`with_backup_store`] is the shorter form (#2791).
 #[must_use = "the store applies only while this guard is alive; bind it with `let _hold`"]
 pub struct BackupStoreGuard {
-    prev: Option<PathBuf>,
+    id: u64,
 }
 
 impl BackupStoreGuard {
-    /// Point later [`BackupSession::new`] calls on this thread at `store`.
+    /// Point later [`BackupSession::new`] calls at `store` while this guard is alive.
     pub fn install(store: &Path) -> Self {
-        let prev = BACKUP_STORE.with(|slot| slot.borrow_mut().replace(store.to_path_buf()));
-        Self { prev }
+        let id = BACKUP_STORE_IDS.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        {
+            let owner = std::thread::current().id();
+            let mut gate = lock_backup_store_gate();
+            loop {
+                let mut stack = lock_backup_store();
+                if !stack.iter().any(|frame| frame.owner != owner) {
+                    stack.push(BackupStoreFrame {
+                        id,
+                        path: store.to_path_buf(),
+                        owner,
+                    });
+                    return Self { id };
+                }
+                drop(stack);
+                gate = wait_backup_store_gate(gate);
+            }
+        }
+        #[cfg(not(test))]
+        {
+            lock_backup_store().push(BackupStoreFrame {
+                id,
+                path: store.to_path_buf(),
+            });
+            Self { id }
+        }
     }
 }
 
 impl Drop for BackupStoreGuard {
     fn drop(&mut self) {
-        let prev = self.prev.take();
-        BACKUP_STORE.with(|slot| *slot.borrow_mut() = prev);
+        let id = self.id;
+        #[cfg(test)]
+        let gate = lock_backup_store_gate();
+        {
+            let mut stack = lock_backup_store();
+            stack.retain(|frame| frame.id != id);
+        }
+        #[cfg(test)]
+        {
+            BACKUP_STORE_GATE_CV.notify_all();
+            drop(gate);
+        }
     }
 }
 
@@ -63,13 +139,45 @@ impl Drop for BackupStoreGuard {
 /// `<store>/<timestamp>` when `store` is outside the project, and records
 /// the project root in the session manifest. A store inside the project
 /// keeps today's `.patchloom/backups` layout (#2791).
+/// The store is visible to Apply on every thread while the guard is alive.
 pub fn with_backup_store<T>(store: &Path, body: impl FnOnce() -> T) -> T {
     let _guard = BackupStoreGuard::install(store);
     body()
 }
 
+#[cfg(test)]
+pub(crate) fn admit_backup_store_waiter(id: std::thread::ThreadId) {
+    lock_backup_store_gate().insert(id);
+}
+
+#[cfg(test)]
+pub(crate) fn release_backup_store_waiter(id: std::thread::ThreadId) {
+    lock_backup_store_gate().remove(&id);
+}
+
 fn active_backup_store() -> Option<PathBuf> {
-    BACKUP_STORE.with(|slot| slot.borrow().clone())
+    #[cfg(not(test))]
+    {
+        return lock_backup_store().last().map(|frame| frame.path.clone());
+    }
+    #[cfg(test)]
+    active_backup_store_for_tests()
+}
+
+#[cfg(test)]
+fn active_backup_store_for_tests() -> Option<PathBuf> {
+    let mut gate = lock_backup_store_gate();
+    loop {
+        let stack = lock_backup_store();
+        let here = std::thread::current().id();
+        let owns_newest = stack.last().is_some_and(|frame| frame.owner == here);
+        let admitted = gate.contains(&here);
+        if owns_newest || admitted || stack.is_empty() {
+            return stack.last().map(|frame| frame.path.clone());
+        }
+        drop(stack);
+        gate = wait_backup_store_gate(gate);
+    }
 }
 
 /// Sidecar written only by [`BackupSession::finalize`].
@@ -4198,5 +4306,148 @@ mod tests {
         assert!(restore_path_from_latest_backup(store.path(), &file).unwrap());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "old\n");
         assert!(!project.path().join(".patchloom").exists());
+    }
+
+    struct ReleaseAdmit(std::thread::ThreadId);
+
+    impl Drop for ReleaseAdmit {
+        fn drop(&mut self) {
+            release_backup_store_waiter(self.0);
+        }
+    }
+
+    fn assert_session_under_store(project: &Path, store: &Path) {
+        let project_backups = project.join(".patchloom").join("backups");
+        let sessions = list_sessions(store).unwrap();
+        assert_eq!(
+            sessions.len(),
+            1,
+            "expected the session under the external store, project backups exist: {}",
+            project_backups.exists()
+        );
+        let ts = &sessions[0].timestamp;
+        assert!(
+            store.join(ts).join("manifest.json").is_file(),
+            "session directory must be <store>/{ts}"
+        );
+        assert!(
+            !project_backups.join(ts).exists(),
+            "project must not contain .patchloom/backups/{ts}"
+        );
+    }
+
+    #[test]
+    fn backup_store_is_visible_on_another_thread() {
+        let project = TempDir::new().unwrap();
+        let store = TempDir::new().unwrap();
+        let file = project.path().join("created.txt");
+        let file_for_worker = file.clone();
+        let (id_tx, id_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let id = std::thread::current().id();
+            id_tx.send(id).unwrap();
+            go_rx.recv().unwrap();
+            let _release = ReleaseAdmit(id);
+            crate::api::file_create(
+                &file_for_worker,
+                "from-thread\n",
+                false,
+                crate::api::ApplyMode::Apply,
+                None,
+            )
+            .unwrap();
+        });
+        let worker_id = id_rx.recv().unwrap();
+        // Admit before install or the test gate deadlocks the join.
+        admit_backup_store_waiter(worker_id);
+        with_backup_store(store.path(), || {
+            go_tx.send(()).unwrap();
+            worker.join().unwrap();
+        });
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "from-thread\n");
+        assert_session_under_store(project.path(), store.path());
+    }
+
+    #[test]
+    fn outer_guard_drop_keeps_inner_store() {
+        let project = TempDir::new().unwrap();
+        let store_a = TempDir::new().unwrap();
+        let store_b = TempDir::new().unwrap();
+        let file = project.path().join("created.txt");
+        let outer = BackupStoreGuard::install(store_a.path());
+        let inner = BackupStoreGuard::install(store_b.path());
+        drop(outer);
+        crate::api::file_create(
+            &file,
+            "under-b\n",
+            false,
+            crate::api::ApplyMode::Apply,
+            None,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "under-b\n");
+        assert_session_under_store(project.path(), store_b.path());
+        assert!(
+            list_sessions(store_a.path()).unwrap().is_empty(),
+            "dropped outer store must not receive the session"
+        );
+        drop(inner);
+        let later = project.path().join("later.txt");
+        crate::api::file_create(
+            &later,
+            "in-project\n",
+            false,
+            crate::api::ApplyMode::Apply,
+            None,
+        )
+        .unwrap();
+        assert!(
+            project.path().join(".patchloom").join("backups").is_dir(),
+            "after the inner guard drops, the next session is in-project"
+        );
+        assert_eq!(list_sessions(store_b.path()).unwrap().len(), 1);
+        assert!(list_sessions(store_a.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn backup_store_is_visible_inside_spawn_blocking() {
+        let project = TempDir::new().unwrap();
+        let store = TempDir::new().unwrap();
+        let file = project.path().join("created.txt");
+        let file_for_task = file.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = rt.spawn(async move {
+            tokio::task::spawn_blocking(move || {
+                let id = std::thread::current().id();
+                admit_backup_store_waiter(id);
+                let _release = ReleaseAdmit(id);
+                ready_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                crate::api::file_create(
+                    &file_for_task,
+                    "from-blocking\n",
+                    false,
+                    crate::api::ApplyMode::Apply,
+                    None,
+                )
+                .unwrap();
+            })
+            .await
+            .unwrap();
+        });
+        ready_rx.recv().unwrap();
+        with_backup_store(store.path(), || {
+            go_tx.send(()).unwrap();
+            rt.block_on(handle).unwrap();
+        });
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "from-blocking\n");
+        assert_session_under_store(project.path(), store.path());
     }
 }
