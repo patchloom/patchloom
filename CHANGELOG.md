@@ -11,6 +11,23 @@ present (applied to the GitHub Release body by the host job). Versioned
 sections below are managed by release-please.
 
 
+## [0.38.0](https://github.com/patchloom/patchloom/compare/patchloom-v0.37.12...patchloom-v0.38.0) (2026-12-14)
+
+
+### Features
+
+* byte file writes, external backups, and entry hashes ([#2793](https://github.com/patchloom/patchloom/issues/2793)) ([8261de6](https://github.com/patchloom/patchloom/commit/8261de6654836323eacfba5daac5b9b76b856714)), closes [#2790](https://github.com/patchloom/patchloom/issues/2790) [#2791](https://github.com/patchloom/patchloom/issues/2791) [#2792](https://github.com/patchloom/patchloom/issues/2792)
+
+
+### Bug Fixes
+
+* close the review gaps in undo, diff, doc, and ini ([#2832](https://github.com/patchloom/patchloom/issues/2832)) ([3e588ba](https://github.com/patchloom/patchloom/commit/3e588ba9bfddf39fc86d25515bb7c9d01ba24cdc))
+* keep dotdot paths and undo errors on the resolved file ([#2795](https://github.com/patchloom/patchloom/issues/2795)) ([58f3a83](https://github.com/patchloom/patchloom/commit/58f3a83485378b508eff7c68aaf317d2d4d518b8))
+* keep resolved paths and hashes on one file ([#2823](https://github.com/patchloom/patchloom/issues/2823)) ([f1897e1](https://github.com/patchloom/patchloom/commit/f1897e130932ad15cda1bc890a22a23b93a7d4ac))
+* open dotdot spellings at the resolved entry ([#2796](https://github.com/patchloom/patchloom/issues/2796)) ([e46f3f4](https://github.com/patchloom/patchloom/commit/e46f3f4b661adb810132806bce85fcb7bb3a59ae))
+* resolve dotdot spellings and the related undo and publish gaps ([#2811](https://github.com/patchloom/patchloom/issues/2811)) ([1355131](https://github.com/patchloom/patchloom/commit/13551311e4f1ad8390c3143f7931e0a47e315125)), closes [#2797](https://github.com/patchloom/patchloom/issues/2797) [#2798](https://github.com/patchloom/patchloom/issues/2798) [#2799](https://github.com/patchloom/patchloom/issues/2799) [#2800](https://github.com/patchloom/patchloom/issues/2800) [#2801](https://github.com/patchloom/patchloom/issues/2801) [#2802](https://github.com/patchloom/patchloom/issues/2802) [#2803](https://github.com/patchloom/patchloom/issues/2803) [#2804](https://github.com/patchloom/patchloom/issues/2804) [#2805](https://github.com/patchloom/patchloom/issues/2805) [#2806](https://github.com/patchloom/patchloom/issues/2806) [#2807](https://github.com/patchloom/patchloom/issues/2807) [#2808](https://github.com/patchloom/patchloom/issues/2808) [#2809](https://github.com/patchloom/patchloom/issues/2809) [#2810](https://github.com/patchloom/patchloom/issues/2810)
+* share a pending body and surface a failed read ([#2825](https://github.com/patchloom/patchloom/issues/2825)) ([b4383ec](https://github.com/patchloom/patchloom/commit/b4383ec9fe8dbf857df5c9765f096daaabb9571b))
+
 ## [0.37.12](https://github.com/patchloom/patchloom/compare/patchloom-v0.37.11...patchloom-v0.37.12) (2026-12-12)
 
 
