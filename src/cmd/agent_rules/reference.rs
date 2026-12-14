@@ -15,13 +15,14 @@ pub(crate) fn append_reference(out: &mut String, show_cli: bool) {
          | `[N]` | Array index (zero-based) | `servers[0].port` |\n\
          | `[*]` | Wildcard (all array elements) | `jobs[*].timeout` |\n\
          | `[key=val]` | Equality predicate (filter by field value) | `deps[name=express].version` |\n\
+         | `[key=/pattern/]` | Unanchored Rust regex on a string field | `deps[name=/^@scope\\//].version` |\n\
          | `[key!=val]` | Not-equal; missing fields do not match | `items[status!=disabled]` |\n\
          | `[key>N]` `[key>=N]` `[key<N]` `[key<=N]` | Numeric compare (`f64`; JSON number or numeric string) | `servers[port>8000]` |\n\
          | `[!key]` | Key absent, JSON `false`, or `null` | `flags[!deprecated]` |\n\n\
          Equality is unchanged: `items[url=a=b]` and `items[url=a>b]` stay `key=value`. \
          Comparison operands must be numeric (`[port>abc]` is `invalid_input`). A present \
          non-numeric field vs `>` / `>=` / `<` / `<=` is also `invalid_input` (not a string \
-         compare). Regex predicates are not supported. \
+         compare). `[key=/pattern/]` is an unanchored Rust regex (`deps[name=/^@scope\\//].version` matches `@scope/a`). An empty `//` or a pattern that does not compile is `invalid_input`. A present non-string field is `invalid_input`. A missing field does not match. `[!key=/pattern/]` is rejected. `[key!=/pattern/]` stays literal not-equal. \
          Segments are separated by `.` or adjacent brackets. A single leading `/` is treated as \
 \"from root\" and stripped (JSON Pointer habit), so `/feature_flag` sets key `feature_flag`, not a key literally named `/feature_flag` (#1794). Only one leading slash is special; `//a` keeps a key named `/a`. Prefer bare keys in prompts (`feature_flag`, `server.port`). A lone `.` (or empty / `/`) is the document root: `doc keys FILE .` lists top-level keys, and `doc set FILE . VALUE` replaces the whole document. Examples:\n\n\
          ```text\n\
@@ -30,6 +31,7 @@ pub(crate) fn append_reference(out: &mut String, show_cli: bool) {
          /feature_flag                   # same as feature_flag (leading slash stripped)\n\
          jobs[0].steps[*].name           # index + wildcard\n\
          dependencies[name=react].version # predicate filter\n\
+         deps[name=/^@scope\\//].version # regex predicate\n\
          data[type=server][port>8000]    # chained equality + numeric compare\n\
          flags[!deprecated]              # absent, false, or null\n\
          ```\n\n\

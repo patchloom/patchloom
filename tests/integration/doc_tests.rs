@@ -5042,6 +5042,49 @@ fn test_doc_update_chained_predicate_apply() {
     assert_eq!(v["data"][1]["port"], 80, "{body}");
 }
 
+/// #2835: regex predicate get returns the version string, and a bad pattern
+/// does not write even with `--apply`.
+#[test]
+fn test_doc_regex_predicate_get_string_and_bad_pattern_does_not_write() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("deps.json");
+    let original = r#"{"deps":[{"name":"@scope/a","version":"1"},{"name":"other","version":"2"}]}"#;
+    fs::write(&file, original).unwrap();
+
+    let output = Command::cargo_bin("patchloom")
+        .unwrap()
+        .args(["--json", "doc", "get"])
+        .arg(&file)
+        .arg(r"deps[name=/^@scope\//].version")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let compact: String = stdout.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        compact.contains(r#""value":"1""#),
+        "doc get --json must report the version string \"1\", got {stdout}"
+    );
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert!(v["value"].is_string(), "value must not be a number: {v}");
+    assert_eq!(v["value"], "1", "{v}");
+
+    let update = Command::cargo_bin("patchloom")
+        .unwrap()
+        .args(["--json", "doc", "update"])
+        .arg(&file)
+        .arg(r"deps[name=/\q/].version")
+        .arg("9")
+        .arg("--apply")
+        .output()
+        .unwrap();
+    assert_eq!(update.status.code(), Some(1), "{update:?}");
+    let err_body = String::from_utf8(update.stdout).unwrap();
+    let err: serde_json::Value = serde_json::from_str(&err_body).unwrap();
+    assert_eq!(err["error_kind"], "invalid_input", "{err}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
+}
+
 /// #2230: existing key=value still works on doc get --json.
 #[test]
 fn test_doc_get_equality_predicate_still_works() {

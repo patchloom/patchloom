@@ -380,17 +380,17 @@ pub fn delete_where(
         .iter()
         .map(|item| {
             if pred_key == "_" || pred_key == "." {
-                selector::value_matches(item, op, pred_val)
+                selector::value_matches(item, op.clone(), pred_val)
             } else if pred_key == "value" {
                 if let Some(field) = item.get("value") {
-                    selector::value_matches(field, op, pred_val)
+                    selector::value_matches(field, op.clone(), pred_val)
                 } else if item.is_object() {
                     Ok(false)
                 } else {
-                    selector::value_matches(item, op, pred_val)
+                    selector::value_matches(item, op.clone(), pred_val)
                 }
             } else {
-                selector::item_matches_predicate(item, pred_key, op, pred_val)
+                selector::item_matches_predicate(item, pred_key, op.clone(), pred_val)
             }
         })
         .collect();
@@ -910,7 +910,7 @@ pub fn update_matching(
             key,
             op,
             value: pred_val,
-        } => update_matching_predicate(value, key, *op, pred_val, rest, new_val),
+        } => update_matching_predicate(value, key, op.clone(), pred_val, rest, new_val),
     }
 }
 
@@ -929,7 +929,7 @@ fn update_matching_predicate(
             .flatten()
             .enumerate()
             .filter_map(|(i, item)| {
-                match selector::item_matches_predicate(item, key, op, pred_val) {
+                match selector::item_matches_predicate(item, key, op.clone(), pred_val) {
                     Ok(true) => Some(Ok(i)),
                     Ok(false) => None,
                     Err(e) => Some(Err(e)),
@@ -953,7 +953,7 @@ fn update_matching_predicate(
     let test_self = selector::eval::predicate_tests_object_self(value, key);
     let iterate = selector::eval::object_has_container_children(value);
     let mut count = 0;
-    if test_self && selector::item_matches_predicate(value, key, op, pred_val)? {
+    if test_self && selector::item_matches_predicate(value, key, op.clone(), pred_val)? {
         count += update_matching(value, rest, new_val)?;
         if rest.is_empty() {
             return Ok(count);
@@ -965,13 +965,13 @@ fn update_matching_predicate(
             .into_iter()
             .flatten()
             .filter(|(_, v)| v.is_object() || v.is_array())
-            .filter_map(
-                |(k, v)| match selector::item_matches_predicate(v, key, op, pred_val) {
+            .filter_map(|(k, v)| {
+                match selector::item_matches_predicate(v, key, op.clone(), pred_val) {
                     Ok(true) => Some(Ok(k.clone())),
                     Ok(false) => None,
                     Err(e) => Some(Err(e)),
-                },
-            )
+                }
+            })
             .collect();
         for k in child_keys? {
             if let Some(child) = value.get_mut(&k) {
@@ -1018,6 +1018,22 @@ mod tests {
         let mut root = json!({"a": {}});
         let val = navigate_mut(&mut root, &segs("a.b"), true, "doc.set").unwrap();
         assert!(val.is_object(), "should create intermediate object");
+    }
+
+    #[test]
+    fn set_at_path_regex_predicate_uses_same_update_hint() {
+        let mut root = json!({"deps":[{"name":"@scope/a","version":"1"}]});
+        let err = set_at_path(
+            &mut root,
+            &segs(r"deps[name=/^@scope\//].version"),
+            json!("9"),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("doc update") && msg.contains("wildcard/predicate"),
+            "regex predicate on doc set must stay on the update hint: {msg}"
+        );
     }
 
     #[test]

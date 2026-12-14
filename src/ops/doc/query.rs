@@ -110,6 +110,12 @@ fn format_selector(segments: &[selector::Segment]) -> String {
                         out.push_str("<=");
                         out.push_str(value);
                     }
+                    selector::PredicateOp::Regex(pattern) => {
+                        out.push_str(key);
+                        out.push_str("=/");
+                        out.push_str(pattern);
+                        out.push('/');
+                    }
                 }
                 out.push(']');
             }
@@ -439,6 +445,12 @@ mod tests {
     }
 
     // -- query_get --
+
+    #[test]
+    fn format_selector_puts_regex_slashes_back() {
+        let sel = selector::parse(r"deps[name=/^@scope\//].version").unwrap();
+        assert_eq!(format_selector(&sel), r"deps[name=/^@scope\//].version");
+    }
 
     #[test]
     fn get_existing_key() {

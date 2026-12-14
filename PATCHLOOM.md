@@ -499,11 +499,12 @@ All `doc` operations use selector paths to address values inside JSON, YAML, and
 | `[N]` | Array index (zero-based) | `servers[0].port` |
 | `[*]` | Wildcard (all array elements) | `jobs[*].timeout` |
 | `[key=val]` | Equality predicate (filter by field value) | `deps[name=express].version` |
+| `[key=/pattern/]` | Unanchored Rust regex on a string field | `deps[name=/^@scope\//].version` |
 | `[key!=val]` | Not-equal; missing fields do not match | `items[status!=disabled]` |
 | `[key>N]` `[key>=N]` `[key<N]` `[key<=N]` | Numeric compare (`f64`; JSON number or numeric string) | `servers[port>8000]` |
 | `[!key]` | Key absent, JSON `false`, or `null` | `flags[!deprecated]` |
 
-Equality is unchanged: `items[url=a=b]` and `items[url=a>b]` stay `key=value`. Comparison operands must be numeric (`[port>abc]` is `invalid_input`). A present non-numeric field vs `>` / `>=` / `<` / `<=` is also `invalid_input` (not a string compare). Regex predicates are not supported. Segments are separated by `.` or adjacent brackets. A single leading `/` is treated as "from root" and stripped (JSON Pointer habit), so `/feature_flag` sets key `feature_flag`, not a key literally named `/feature_flag` (#1794). Only one leading slash is special; `//a` keeps a key named `/a`. Prefer bare keys in prompts (`feature_flag`, `server.port`). A lone `.` (or empty / `/`) is the document root: `doc keys FILE .` lists top-level keys, and `doc set FILE . VALUE` replaces the whole document. Examples:
+Equality is unchanged: `items[url=a=b]` and `items[url=a>b]` stay `key=value`. Comparison operands must be numeric (`[port>abc]` is `invalid_input`). A present non-numeric field vs `>` / `>=` / `<` / `<=` is also `invalid_input` (not a string compare). `[key=/pattern/]` is an unanchored Rust regex (`deps[name=/^@scope\//].version` matches `@scope/a`). An empty `//` or a pattern that does not compile is `invalid_input`. A present non-string field is `invalid_input`. A missing field does not match. `[!key=/pattern/]` is rejected. `[key!=/pattern/]` stays literal not-equal. Segments are separated by `.` or adjacent brackets. A single leading `/` is treated as "from root" and stripped (JSON Pointer habit), so `/feature_flag` sets key `feature_flag`, not a key literally named `/feature_flag` (#1794). Only one leading slash is special; `//a` keeps a key named `/a`. Prefer bare keys in prompts (`feature_flag`, `server.port`). A lone `.` (or empty / `/`) is the document root: `doc keys FILE .` lists top-level keys, and `doc set FILE . VALUE` replaces the whole document. Examples:
 
 ```text
 .                               # document root (keys / whole-document set)
@@ -511,6 +512,7 @@ scripts.test                    # simple selector path
 /feature_flag                   # same as feature_flag (leading slash stripped)
 jobs[0].steps[*].name           # index + wildcard
 dependencies[name=react].version # predicate filter
+deps[name=/^@scope\//].version # regex predicate
 data[type=server][port>8000]    # chained equality + numeric compare
 flags[!deprecated]              # absent, false, or null
 ```

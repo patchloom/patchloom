@@ -814,7 +814,7 @@ Use these when the top level `doc` command is right, but you need a specific str
 - `!=` not-equal (`items[status!=disabled]`). A missing field does not match.
 - `>`, `>=`, `<`, `<=` numeric compare on JSON numbers or numeric strings (`servers[port>8000]`). The operand after the operator must parse as a number (`[port>abc]` is `invalid_input`). A present non-numeric field vs one of these operators is `invalid_input`, not a lexicographic compare. A missing field does not match.
 - `[!key]` matches when `key` is absent, JSON `false`, or `null` (`flags[!deprecated]`).
-- Regex predicates are not supported.
+- `[key=/pattern/]` is an unanchored Rust regex on a string field (`deps[name=/^@scope\//].version` matches `@scope/a`). An empty `//` or a pattern that does not compile is `invalid_input`. A present non-string field is `invalid_input`. A missing field does not match. `[!key=/pattern/]` is rejected. `[key!=/pattern/]` stays literal not-equal.
 
 Predicates can be chained: `data[type=server][port>8000]`.
 
