@@ -202,22 +202,37 @@ fn quote_selector_atom(atom: &str) -> String {
     }
 }
 
-/// When an unquoted dotted selector misses, an INI key may contain the dots.
+/// Rewrite an unquoted dotted INI selector when the loaded tree shows the
+/// dots are one section name or one key.
 ///
-/// `database.host` still walks section then key, because that walk hits.
-/// `database.server.port` hits key `server.port` inside section `database`
-/// when that key is present. A root key `server.port` is used only when no
-/// section path matches. Shorter section prefixes are tried first.
+/// An exact root object is that section: `server.port` addresses
+/// `[server.port]`, not section `[server]` and key `port`. A missing key
+/// under that section is still rewritten (`server.port.timeout` becomes
+/// `"server.port".timeout`). `database.host` still walks section then key
+/// when that walk hits. `database.server.port` hits key `server.port`
+/// inside section `database` when that key is present. A root scalar
+/// `server.port` is used only when no plain section path matches and no
+/// section has that name. Shorter dotted keys are tried before a longer
+/// dotted section prefix.
 fn ini_existing_dotted_selector(root: &serde_json::Value, selector: &str) -> Option<String> {
     let parts = plain_dot_parts(selector)?;
+    let obj = root.as_object()?;
+    // Exact section name beats a key of the same spelling in a shorter section.
+    if obj.get(selector).is_some_and(serde_json::Value::is_object) {
+        return Some(quote_selector_atom(selector));
+    }
     let parsed = selector::parse(selector).ok()?;
     if !selector::eval(root, &parsed).is_empty() {
         return None;
     }
-    let obj = root.as_object()?;
+    // Existing dotted key, shorter prefix first. A normal one-segment
+    // section plus a one-segment key is the plain walk, not this rewrite.
     for i in 1..parts.len() {
         let section = parts[..i].join(".");
         let key = parts[i..].join(".");
+        if !section.contains('.') && !key.contains('.') {
+            continue;
+        }
         if obj
             .get(&section)
             .and_then(serde_json::Value::as_object)
@@ -230,6 +245,24 @@ fn ini_existing_dotted_selector(root: &serde_json::Value, selector: &str) -> Opt
             ));
         }
     }
+    // Longest existing dotted section that is a proper prefix. A one-segment
+    // prefix does not authorize a missing dotted key (#2770).
+    let mut longest: Option<usize> = None;
+    for i in 2..parts.len() {
+        let section = parts[..i].join(".");
+        if obj.get(&section).is_some_and(serde_json::Value::is_object) {
+            longest = Some(i);
+        }
+    }
+    if let Some(i) = longest {
+        let section = parts[..i].join(".");
+        let key = parts[i..].join(".");
+        return Some(format!(
+            "{}.{}",
+            quote_selector_atom(&section),
+            quote_selector_atom(&key)
+        ));
+    }
     if obj.get(selector).is_some_and(|value| !value.is_object()) {
         return Some(quote_selector_atom(selector));
     }
@@ -238,6 +271,8 @@ fn ini_existing_dotted_selector(root: &serde_json::Value, selector: &str) -> Opt
 
 /// An INI document has no section inside a section. Three or more plain
 /// dots that do not name an existing key would make `doc set` create one.
+/// A missing key under an existing dotted section is not an invented nest;
+/// a three-part selector whose only existing prefix is one segment still is.
 pub(crate) fn ini_selector_invents_nest(root: &serde_json::Value, selector: &str) -> bool {
     let Some(parts) = plain_dot_parts(selector) else {
         return false;

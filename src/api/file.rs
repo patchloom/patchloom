@@ -52,7 +52,9 @@ fn file_write(
     // Fallback for no-cli/files builds: delegate to the ops layer directly.
     let display = path.to_string_lossy();
     let abs = match &op {
-        Operation::FileDelete { .. } => super::library_abs_path_entry(path, guard)?,
+        Operation::FileDelete { .. } | Operation::FileCreate { .. } => {
+            super::library_abs_path_entry(path, guard)?
+        }
         _ => super::library_abs_path(path, guard)?,
     };
     let path = abs.as_path();
@@ -72,8 +74,6 @@ fn file_write(
             }
             crate::ops::file::ensure_parent_components_are_directories(path)?;
             let force = force.unwrap_or(false);
-            // Match engine path: refuse existing without force in all modes
-            // (Preview/Check/Apply). Preview must not soft-succeed (#MPI dual-path).
             if !force && path_entry_exists(path) {
                 let shown = path.display().to_string();
                 return Err(anyhow::Error::new(crate::exit::AlreadyExistsError {
@@ -325,7 +325,7 @@ pub fn file_create(
     guard: Option<&PathGuard>,
 ) -> anyhow::Result<EditResult> {
     #[cfg(any(feature = "cli", feature = "files"))]
-    let abs = abs_path(path, guard)?;
+    let abs = super::library_abs_path_entry(path, guard)?;
     #[cfg(any(feature = "cli", feature = "files"))]
     let op_path = super::library_op_path(path, &abs, guard);
     #[cfg(not(any(feature = "cli", feature = "files")))]
@@ -618,7 +618,7 @@ pub fn file_prepend(
 /// Same Apply path as [`file_create`]: PathGuard (entry check and follow
 /// check), one backup session on [`EditResult::backup_session`], and the
 /// hardlink-preserving commit. `force` overwrites a binary or invalid UTF-8
-/// file. A symlink destination is refused (#2790). A spelling the guard
+/// file. A symlink destination is refused, including `..` (#2830). A spelling the guard
 /// accepts is written at the resolved path, including `..` after a directory
 /// symlink. Permission and sharing errors match [`file_append_bytes`].
 pub fn file_create_bytes(
@@ -672,10 +672,12 @@ fn file_write_bytes(
     }
     crate::ops::file::ensure_not_windows_ads_path(path, &path.to_string_lossy())?;
     crate::ops::file::ensure_not_windows_illegal_dest(path, &path.to_string_lossy())?;
-    // Entry check keeps a workspace symlink inside the guard. The follow
-    // check still refuses a target that leaves the workspace.
     super::ensure_contained_entry(guard, path)?;
-    let abs = super::library_abs_path(path, guard)?;
+    let abs = if is_create {
+        super::library_abs_path_entry(path, guard)?
+    } else {
+        super::library_abs_path(path, guard)?
+    };
     let abs = abs.as_path();
     let display = path.to_string_lossy();
 

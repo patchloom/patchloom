@@ -2363,6 +2363,90 @@ fn dotdot_then_plain_name_share_one_pending_buffer() {
 }
 
 #[test]
+fn doc_set_dotdot_then_plain_keeps_both_edits() {
+    let real = TempDir::new().unwrap();
+    let proj = real.path().join("proj");
+    let nested = proj.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(proj.join("app.json"), r#"{"a":1,"b":1}"#).unwrap();
+    if !try_symlink_dir(&nested, &proj.join("sub")) {
+        return;
+    }
+    let link_dir = TempDir::new().unwrap();
+    let cwd = link_dir.path().join("cwd");
+    if !try_symlink_dir(&proj, &cwd) {
+        return;
+    }
+
+    let via_dotdot =
+        crate::containment::path_for_io_entry(&cwd.join("sub").join("..").join("app.json"))
+            .unwrap();
+    let plain = cwd.join("app.json");
+    assert_ne!(via_dotdot, plain);
+    assert_eq!(
+        crate::containment::safe_canonicalize(&via_dotdot).unwrap(),
+        crate::containment::safe_canonicalize(&plain).unwrap()
+    );
+
+    let mut fixture = TxStateFixture::new();
+    {
+        let mut tx = fixture.state(&cwd);
+        execute_doc_op(
+            &Operation::DocSet {
+                path: "sub/../app.json".into(),
+                selector: "a".into(),
+                value: serde_json::json!(2),
+                if_exists: false,
+            },
+            &mut tx,
+        )
+        .expect("dotdot doc.set");
+        execute_doc_op(
+            &Operation::DocSet {
+                path: "app.json".into(),
+                selector: "b".into(),
+                value: serde_json::json!(3),
+                if_exists: false,
+            },
+            &mut tx,
+        )
+        .expect("plain doc.set");
+
+        assert_eq!(tx.doc_cache.len(), 1, "{:?}", tx.doc_cache.keys());
+        {
+            let cached = tx
+                .doc_cache
+                .get(&via_dotdot)
+                .expect("cache key is the first pending spelling");
+            assert_eq!(cached.value["a"], serde_json::json!(2));
+            assert_eq!(cached.value["b"], serde_json::json!(3));
+        }
+
+        flush_doc_cache(
+            tx.pending,
+            tx.deletions,
+            tx.write_targets,
+            tx.policy_finalized,
+            tx.doc_cache,
+        )
+        .expect("flush");
+    }
+
+    assert!(fixture.doc_cache.is_empty());
+    assert_eq!(fixture.pending.len(), 1, "{:?}", fixture.pending);
+    let (key, (original, current)) = fixture.pending.iter().next().unwrap();
+    assert_eq!(key, &via_dotdot);
+    assert_ne!(key, &plain);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(original).unwrap(),
+        serde_json::json!({"a": 1, "b": 1})
+    );
+    let current_json: serde_json::Value = serde_json::from_str(current).unwrap();
+    assert_eq!(current_json["a"], serde_json::json!(2));
+    assert_eq!(current_json["b"], serde_json::json!(3));
+}
+
+#[test]
 fn create_dotdot_then_plain_edit_shares_one_buffer() {
     let real = TempDir::new().unwrap();
     let proj = real.path().join("proj");
