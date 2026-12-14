@@ -191,8 +191,9 @@ pub struct Manifest {
     pub created_dirs: Vec<String>,
 }
 
-/// On-disk manifest. `project_root` is set only for an external store so
-/// restore can find the tree the files belong to. Old manifests omit it.
+/// On-disk manifest. `project_root` is written only for an external store.
+/// Restore uses it only when [`session_honors_recorded_root`] is true. An
+/// in-project session ignores it. Old manifests omit the field.
 #[derive(Serialize)]
 struct ManifestOnDisk<'a> {
     #[serde(flatten)]
@@ -928,7 +929,7 @@ pub fn restore_path_from_latest_backup(project_root: &Path, path: &Path) -> anyh
     for manifest in &sessions {
         let session_dir = session_dir_under_backup(project_root, &manifest.timestamp)?;
         let (full, recorded) = load_session_manifest(&session_dir, &manifest.timestamp)?;
-        let root = project_root_for_restore(project_root, recorded);
+        let root = project_root_for_restore(project_root, &session_dir, recorded.as_deref())?;
         let hit = manifest_has_path(&full.entries, path, &root);
         if hit {
             return restore_path_from_session(project_root, &manifest.timestamp, path);
@@ -963,7 +964,8 @@ pub fn restore_path_from_session_with_guard(
 ) -> anyhow::Result<bool> {
     let session_dir = session_dir_under_backup(project_root, session_timestamp)?;
     let (manifest, recorded) = load_session_manifest(&session_dir, session_timestamp)?;
-    let project_root_buf = project_root_for_restore(project_root, recorded);
+    let project_root_buf =
+        project_root_for_restore(project_root, &session_dir, recorded.as_deref())?;
     let project_root = project_root_buf.as_path();
 
     let Some(entry) = find_manifest_entry(&manifest.entries, path, project_root) else {
@@ -1223,8 +1225,11 @@ fn restore_live_case_only_pair(
 
 /// Restore a specific backup session, returning the number of files restored.
 ///
-/// `project_root` may be the project or an external backup store. A store
-/// session restores into the project root recorded in the manifest (#2791).
+/// `project_root` may be the project or an external backup store. A marked
+/// external store still restores into the recorded absolute project root
+/// (#2791). An in-project session ignores manifest `project_root` and uses
+/// the caller root. A missing, empty, or relative recorded root on a marked
+/// store is `invalid_input`.
 ///
 /// Uncontained (no [`PathGuard`]). Legitimate `__external__*` entries from a
 /// real [`BackupSession`] still restore. Use
@@ -1245,7 +1250,8 @@ pub fn restore_session_with_guard(
 ) -> anyhow::Result<usize> {
     let session_dir = session_dir_under_backup(project_root, timestamp)?;
     let (manifest, recorded) = load_session_manifest(&session_dir, timestamp)?;
-    let project_root_buf = project_root_for_restore(project_root, recorded);
+    let project_root_buf =
+        project_root_for_restore(project_root, &session_dir, recorded.as_deref())?;
     let project_root = project_root_buf.as_path();
 
     // Phase 1: validate all entries and required blobs before any mutation so
@@ -1669,7 +1675,7 @@ fn backup_listing_dir(root_or_store: &Path) -> Option<PathBuf> {
 fn load_session_manifest(
     session_dir: &Path,
     timestamp: &str,
-) -> anyhow::Result<(Manifest, Option<PathBuf>)> {
+) -> anyhow::Result<(Manifest, Option<String>)> {
     let manifest_path = session_dir.join("manifest.json");
     let content = std::fs::read_to_string(&manifest_path).with_context(|| {
         format!(
@@ -1678,15 +1684,48 @@ fn load_session_manifest(
     })?;
     let on_disk: ManifestOnDiskOwned = serde_json::from_str(&content)
         .with_context(|| format!("parsing backup manifest for session {timestamp}"))?;
-    let root = on_disk
-        .project_root
-        .filter(|raw| !raw.is_empty())
-        .map(PathBuf::from);
-    Ok((on_disk.manifest, root))
+    Ok((on_disk.manifest, on_disk.project_root))
 }
 
-fn project_root_for_restore(root_or_store: &Path, recorded: Option<PathBuf>) -> PathBuf {
-    recorded.unwrap_or_else(|| root_or_store.to_path_buf())
+fn project_root_for_restore(
+    root_or_store: &Path,
+    session_dir: &Path,
+    recorded: Option<&str>,
+) -> anyhow::Result<PathBuf> {
+    if session_honors_recorded_root(session_dir) {
+        absolute_recorded_root(recorded)
+    } else {
+        Ok(root_or_store.to_path_buf())
+    }
+}
+
+fn session_honors_recorded_root(session_dir: &Path) -> bool {
+    // In-project layout wins even if somebody dropped `.patchloom-store`
+    // into `.patchloom/backups`. `is_under_backup_dir` is the existing
+    // case-insensitive `.patchloom` + `backups` check.
+    if is_under_backup_dir(session_dir) {
+        return false;
+    }
+    session_dir.parent().is_some_and(is_store_marker)
+}
+
+fn absolute_recorded_root(recorded: Option<&str>) -> anyhow::Result<PathBuf> {
+    let Some(raw) = recorded else {
+        return Err(crate::exit::InvalidInputError {
+            msg: "external backup store session is missing project_root".to_string(),
+        }
+        .into());
+    };
+    let path = Path::new(raw);
+    if raw.is_empty() || path.is_relative() {
+        return Err(crate::exit::InvalidInputError {
+            msg: format!(
+                "external backup store session project_root must be an absolute path, got {raw:?}"
+            ),
+        }
+        .into());
+    }
+    Ok(path.to_path_buf())
 }
 
 fn contained_session_dir(
@@ -3835,6 +3874,156 @@ mod tests {
         assert!(
             dest.symlink_metadata().unwrap().file_type().is_symlink(),
             "dest entry must remain a symlink"
+        );
+    }
+
+    fn write_session_with_project_root(
+        session_dir: &Path,
+        timestamp: &str,
+        project_root: &str,
+        blob: &[u8],
+    ) {
+        std::fs::create_dir_all(session_dir).unwrap();
+        std::fs::write(session_dir.join("a.txt"), blob).unwrap();
+        let manifest = serde_json::json!({
+            "timestamp": timestamp,
+            "entries": [{
+                "path": "a.txt",
+                "action": "modified",
+            }],
+            "project_root": project_root,
+        });
+        std::fs::write(
+            session_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn in_project_manifest_ignores_recorded_project_root() {
+        let project = TempDir::new().unwrap();
+        let other = TempDir::new().unwrap();
+        let session_dir = project.path().join(BACKUP_DIR).join("inproj-ignore-root");
+        let other_root = other.path().to_string_lossy().into_owned();
+        write_session_with_project_root(
+            &session_dir,
+            "inproj-ignore-root",
+            &other_root,
+            b"from-backup",
+        );
+        std::fs::write(project.path().join("a.txt"), b"dirty").unwrap();
+        std::fs::write(other.path().join("a.txt"), b"untouched").unwrap();
+        let n = restore_session(project.path(), "inproj-ignore-root").unwrap();
+        assert!(n >= 1);
+        assert_eq!(
+            std::fs::read(project.path().join("a.txt")).unwrap(),
+            b"from-backup"
+        );
+        assert_eq!(
+            std::fs::read(other.path().join("a.txt")).unwrap(),
+            b"untouched"
+        );
+
+        let rel_dir = project.path().join(BACKUP_DIR).join("inproj-ignore-rel");
+        write_session_with_project_root(
+            &rel_dir,
+            "inproj-ignore-rel",
+            "rel-2827",
+            b"from-rel-ignored",
+        );
+        std::fs::write(project.path().join("a.txt"), b"dirty-rel").unwrap();
+        restore_session(project.path(), "inproj-ignore-rel").unwrap();
+        assert_eq!(
+            std::fs::read(project.path().join("a.txt")).unwrap(),
+            b"from-rel-ignored"
+        );
+        assert!(
+            !std::env::current_dir()
+                .unwrap()
+                .join("rel-2827")
+                .join("a.txt")
+                .exists()
+        );
+
+        let store = TempDir::new().unwrap();
+        std::fs::write(store.path().join(STORE_MARKER), STORE_MARKER_BYTES).unwrap();
+        assert!(is_store_marker(store.path()));
+        assert!(!store.path().join(".patchloom").join("backups").exists());
+        let ext = store.path().join("ext-uses-root");
+        let project_root = project.path().to_string_lossy().into_owned();
+        write_session_with_project_root(&ext, "ext-uses-root", &project_root, b"from-store");
+        std::fs::write(project.path().join("a.txt"), b"dirty-again").unwrap();
+        restore_session(store.path(), "ext-uses-root").unwrap();
+        assert_eq!(
+            std::fs::read(project.path().join("a.txt")).unwrap(),
+            b"from-store"
+        );
+        assert!(!store.path().join("a.txt").exists());
+        assert_eq!(
+            std::fs::read(other.path().join("a.txt")).unwrap(),
+            b"untouched"
+        );
+    }
+
+    #[test]
+    fn marked_store_rejects_empty_or_relative_project_root() {
+        let project = TempDir::new().unwrap();
+        std::fs::write(project.path().join("a.txt"), b"keep-project").unwrap();
+
+        let store = TempDir::new().unwrap();
+        std::fs::write(store.path().join(STORE_MARKER), STORE_MARKER_BYTES).unwrap();
+        std::fs::write(store.path().join("a.txt"), b"sentinel").unwrap();
+        let empty = store.path().join("ext-empty-root");
+        write_session_with_project_root(&empty, "ext-empty-root", "", b"from-empty");
+        let err = restore_session(store.path(), "ext-empty-root").unwrap_err();
+        assert!(
+            crate::exit::is_invalid_input(&err),
+            "empty project_root must be invalid_input, got: {err:#}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("absolute"),
+            "empty project_root must require an absolute path, got: {msg}"
+        );
+        assert_eq!(
+            std::fs::read(store.path().join("a.txt")).unwrap(),
+            b"sentinel"
+        );
+        assert_eq!(
+            std::fs::read(project.path().join("a.txt")).unwrap(),
+            b"keep-project"
+        );
+
+        let store_rel = TempDir::new().unwrap();
+        std::fs::write(store_rel.path().join(STORE_MARKER), STORE_MARKER_BYTES).unwrap();
+        std::fs::write(store_rel.path().join("a.txt"), b"sentinel").unwrap();
+        let rel = store_rel.path().join("ext-rel-root");
+        write_session_with_project_root(&rel, "ext-rel-root", "rel-2827", b"from-rel");
+        let err = restore_session(store_rel.path(), "ext-rel-root").unwrap_err();
+        assert!(
+            crate::exit::is_invalid_input(&err),
+            "relative project_root must be invalid_input, got: {err:#}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("absolute"),
+            "relative project_root must require an absolute path, got: {msg}"
+        );
+        assert_eq!(
+            std::fs::read(project.path().join("a.txt")).unwrap(),
+            b"keep-project"
+        );
+        assert!(
+            !std::env::current_dir()
+                .unwrap()
+                .join("rel-2827")
+                .join("a.txt")
+                .exists()
+        );
+        assert_eq!(
+            std::fs::read(store_rel.path().join("a.txt")).unwrap(),
+            b"sentinel"
         );
     }
 

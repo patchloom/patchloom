@@ -1124,7 +1124,12 @@ pub struct DiffArgs {
     pub lang: Option<String>,
 }
 
-/// Path of `target` relative to `cwd`, after both are canonicalized.
+/// Path of `target` relative to `cwd`, for git paths.
+///
+/// A lexical prefix wins, including when the leaf is missing and the
+/// spelling has no `..`. If that misses, canonicalize. A missing leaf
+/// is `NotFound` from `safe_canonicalize`; keep the nearest existing
+/// ancestor plus the leaf name instead of treating it as an escape.
 pub(crate) fn repo_relative_path(
     cwd: &std::path::Path,
     target: &std::path::Path,
@@ -1141,7 +1146,13 @@ pub(crate) fn repo_relative_path(
         return Some(text);
     }
     let cwd_real = crate::containment::safe_canonicalize(cwd).ok()?;
-    let target_real = crate::containment::safe_canonicalize(target).ok()?;
+    let target_real = match crate::containment::safe_canonicalize(target) {
+        Ok(path) => path,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            crate::containment::canonicalize_or_ancestor(target).ok()?
+        }
+        Err(_) => return None,
+    };
     rel_string(target_real.strip_prefix(&cwd_real).ok()?)
 }
 
@@ -1166,7 +1177,7 @@ pub(super) fn run_diff(args: DiffArgs, global: &GlobalFlags) -> anyhow::Result<u
         &target,
     );
     crate::verbose!(
-        "ast diff: file={}, from={}, lang={lang}",
+        "ast diff: file={}, from={}, lang={lang}, git={git_path}",
         args.path,
         args.from
     );
@@ -1817,6 +1828,96 @@ mod tests {
             exit::NO_MATCHES,
             "same bytes at HEAD and in the worktree must report no structural changes"
         );
+    }
+
+    #[test]
+    fn ast_diff_dotdot_missing_leaf_uses_git() {
+        let Some((sandbox, proj, _rel, spelling)) = dotdot_inside_fixture("inside.rs") else {
+            return;
+        };
+        fs::write(proj.join("inside.rs"), "fn old_name() {}\n").unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&proj)
+                .env("GIT_AUTHOR_NAME", "CI")
+                .env("GIT_AUTHOR_EMAIL", "ci@example.com")
+                .env("GIT_COMMITTER_NAME", "CI")
+                .env("GIT_COMMITTER_EMAIL", "ci@example.com")
+                .output()
+                .expect("git command failed to spawn")
+        };
+        let init = git(&["init", "-q"]);
+        assert!(
+            init.status.success(),
+            "git init failed: {}",
+            String::from_utf8_lossy(&init.stderr)
+        );
+        let add = git(&["add", "inside.rs"]);
+        assert!(
+            add.status.success(),
+            "git add failed: {}",
+            String::from_utf8_lossy(&add.stderr)
+        );
+        let commit = git(&["commit", "-q", "-m", "old"]);
+        assert!(
+            commit.status.success(),
+            "git commit failed: {}",
+            String::from_utf8_lossy(&commit.stderr)
+        );
+        fs::write(proj.join("inside.rs"), "fn new_name() {}\n").unwrap();
+        let add = git(&["add", "inside.rs"]);
+        assert!(
+            add.status.success(),
+            "git add failed: {}",
+            String::from_utf8_lossy(&add.stderr)
+        );
+        let commit = git(&["commit", "-q", "-m", "new"]);
+        assert!(
+            commit.status.success(),
+            "git commit failed: {}",
+            String::from_utf8_lossy(&commit.stderr)
+        );
+        fs::remove_file(proj.join("inside.rs")).unwrap();
+        assert!(
+            !proj.join("inside.rs").exists(),
+            "worktree leaf must be gone"
+        );
+
+        let link_dir = TempDir::new().unwrap();
+        let cwd_link = link_dir.path().join("cwd");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&proj, &cwd_link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&proj, &cwd_link).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+        if !linked {
+            return;
+        }
+
+        let mut global = GlobalFlags::test_with_cwd(&cwd_link);
+        global.quiet = true;
+        let cwd = global.resolve_cwd().unwrap();
+        let resolved = crate::containment::path_for_io_entry(&cwd.join(&spelling)).unwrap();
+        assert!(!resolved.exists(), "worktree leaf must be missing");
+        assert!(
+            resolved.strip_prefix(&cwd).is_err(),
+            "resolved leaf must not be a lexical prefix of cwd"
+        );
+        let result = run_diff(
+            DiffArgs {
+                path: spelling,
+                from: "HEAD~1".into(),
+                to: Some("HEAD".into()),
+                lang: Some("rust".into()),
+            },
+            &global,
+        );
+        let code = result.expect("ast diff must ask git for the missing leaf");
+        assert_eq!(code, exit::SUCCESS);
+        let _ = sandbox;
+        let _ = link_dir;
     }
 
     fn assert_search_timeout(result: anyhow::Result<u8>) {

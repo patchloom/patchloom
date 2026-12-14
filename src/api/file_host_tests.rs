@@ -292,6 +292,92 @@ fn file_create_bytes_symlink_does_not_suggest_force() {
     assert_eq!(std::fs::read(&target).unwrap(), b"keep");
 }
 
+fn try_symlink_file(target: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(target, link).is_ok()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, link);
+        false
+    }
+}
+
+/// Absolute `sub/../link.txt` so the spelling contains `..`.
+fn dotdot_file_symlink() -> Option<(tempfile::TempDir, PathBuf, PathBuf)> {
+    let dir = tempfile::TempDir::new().unwrap();
+    let proj = dir.path().join("proj");
+    let nested = proj.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    if !try_symlink_dir(&nested, &proj.join("sub")) {
+        return None;
+    }
+    let target = proj.join("target.txt");
+    let link = proj.join("link.txt");
+    std::fs::write(&target, b"keep").unwrap();
+    if !try_symlink_file(&target, &link) {
+        return None;
+    }
+    let via = proj.join("sub").join("..").join("link.txt");
+    Some((dir, via, target))
+}
+
+#[test]
+fn file_create_bytes_dotdot_force_refuses_symlink() {
+    let Some((_dir, via, target)) = dotdot_file_symlink() else {
+        return;
+    };
+    let err = file_create_bytes(&via, b"new", true, ApplyMode::Apply, None).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        crate::exit::is_invalid_input(&err),
+        "force create through dotdot must refuse the link, got {msg}"
+    );
+    assert!(
+        msg.contains("refusing to write through symlink destination"),
+        "{msg}"
+    );
+    assert!(msg.contains("link.txt"), "{msg}");
+    assert!(!msg.contains("target.txt"), "{msg}");
+    assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+
+    let err = file_create_bytes(&via, b"new", false, ApplyMode::Apply, None).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        crate::exit::is_already_exists(&err),
+        "unforced create stays already_exists, got {msg}"
+    );
+    assert!(msg.contains("not overwritten"), "{msg}");
+    assert!(!msg.contains("force"), "{msg}");
+    assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+}
+
+#[cfg(any(feature = "cli", feature = "files"))]
+#[test]
+fn file_create_dotdot_force_refuses_symlink() {
+    let Some((_dir, via, target)) = dotdot_file_symlink() else {
+        return;
+    };
+    let err = super::file_create(&via, "new", true, ApplyMode::Apply, None).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        crate::exit::is_invalid_input(&err),
+        "text force create through dotdot must refuse the link, got {msg}"
+    );
+    assert!(
+        msg.contains("refusing to write through symlink destination"),
+        "{msg}"
+    );
+    assert!(msg.contains("link.txt"), "{msg}");
+    assert!(!msg.contains("target.txt"), "{msg}");
+    assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+}
+
 fn restore_mode(path: &Path) {
     #[cfg(unix)]
     {

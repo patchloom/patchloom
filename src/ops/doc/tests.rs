@@ -4169,6 +4169,74 @@ mod regression {
             "second operation must produce correct output: {result2}"
         );
     }
+
+    #[test]
+    fn ini_section_name_with_dot_is_one_selector() {
+        let text = "[server.port]\nhost=localhost\n";
+        let root = parse_doc(text, &FileFormat::Ini).unwrap();
+
+        let host_sel = selector_for_loaded_value(FileFormat::Ini, &root, "server.port.host");
+        match crate::ops::doc::query::query_get(&root, host_sel.as_ref()).unwrap() {
+            crate::ops::doc::query::QueryResult::Values(vals) => {
+                assert_eq!(vals, vec![json!("localhost")]);
+            }
+            other => panic!("expected localhost, got {other:?}"),
+        }
+
+        let section_sel = selector_for_loaded_value(FileFormat::Ini, &root, "server.port");
+        let keys = crate::ops::doc::query::keys_at(&root, section_sel.as_ref()).unwrap();
+        assert_eq!(keys, vec!["host".to_string()]);
+
+        let mut updated = root.clone();
+        let ready = prepare_loaded_mutation(
+            FileFormat::Ini,
+            &updated,
+            DocMutation::Set {
+                selector: "server.port.timeout".into(),
+                value: json!(1),
+            },
+        )
+        .expect("missing key under a dotted section");
+        apply_doc_mutation(&mut updated, ready).unwrap();
+        assert!(
+            updated.get("server").is_none(),
+            "in-memory tree must not gain server: {updated}"
+        );
+        let text_out = serialize_value_preserving(text, &root, &updated, &FileFormat::Ini).unwrap();
+        assert!(text_out.contains("[server.port]"), "{text_out}");
+        assert!(text_out.contains("timeout=1"), "{text_out}");
+        let reparsed = parse_doc(&text_out, &FileFormat::Ini).unwrap();
+        assert!(reparsed.get("server").is_none(), "{reparsed}");
+        assert_eq!(reparsed["server.port"]["host"], json!("localhost"));
+        assert_eq!(reparsed["server.port"]["timeout"], json!("1"));
+
+        let fresh = parse_doc("[database]\nhost=localhost\n", &FileFormat::Ini).unwrap();
+        assert!(ini_selector_invents_nest(&fresh, "database.server.port"));
+        assert!(
+            prepare_loaded_mutation(
+                FileFormat::Ini,
+                &fresh,
+                DocMutation::Set {
+                    selector: "database.server.port".into(),
+                    value: json!(1),
+                },
+            )
+            .is_none()
+        );
+        assert!(fresh.get("server").is_none(), "{fresh}");
+        assert!(fresh["database"].get("server").is_none(), "{fresh}");
+
+        let big = parse_doc("[server.port]\nn=18446744073709551616\n", &FileFormat::Ini).unwrap();
+        let nsel = selector_for_loaded_value(FileFormat::Ini, &big, "server.port.n");
+        match crate::ops::doc::query::query_get(&big, nsel.as_ref()).unwrap() {
+            crate::ops::doc::query::QueryResult::Values(vals) => {
+                assert_eq!(vals, vec![json!("18446744073709551616")]);
+                assert!(vals[0].is_string());
+                assert!(!vals[0].is_number());
+            }
+            other => panic!("expected decimal string, got {other:?}"),
+        }
+    }
 }
 
 mod yaml_cst_cleanup {
