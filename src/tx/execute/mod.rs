@@ -103,25 +103,50 @@ pub(crate) fn enforce_guard_for_op(
 /// Pending key for `path`.
 ///
 /// An exact hit wins, so two plain edits keep the `cwd.join` spelling
-/// (#2632). When that key is missing, reuse an existing pending key that
-/// is the same file: both exist and canonicalize equal. The scan is over
-/// the plan's pending set (#2821). Do not canonicalize a new key.
+/// (#2632). When that key is missing, reuse a pending key with the same
+/// resolved identity, even when the leaf does not exist yet. A `..`
+/// spelling uses `path_for_io_entry`. A spelling without `..` canonicalizes
+/// an existing parent and joins the file name. The scan is over the plan's
+/// pending set (#2821). Do not canonicalize a new key that has no pending
+/// match.
 pub(crate) fn same_file_pending_key(
     pending: &HashMap<PathBuf, (String, String)>,
     path: &Path,
 ) -> PathBuf {
-    if pending.contains_key(path) || !path.exists() {
+    if pending.contains_key(path) || pending.is_empty() {
         return path.to_path_buf();
     }
-    let Ok(want) = crate::containment::safe_canonicalize(path) else {
+    let Some(want) = pending_path_identity(path) else {
         return path.to_path_buf();
     };
     for key in pending.keys() {
-        if key.exists() && crate::containment::safe_canonicalize(key).ok().as_ref() == Some(&want) {
+        if pending_path_identity(key).as_ref() == Some(&want) {
             return key.clone();
         }
     }
     path.to_path_buf()
+}
+
+/// Identity used only to alias pending keys.
+///
+/// The leaf does not need to exist. A path with `..` follows directory
+/// symlinks via `path_for_io_entry`. Any other path keeps its file name and
+/// canonicalizes the parent only when that parent exists.
+fn pending_path_identity(path: &Path) -> Option<PathBuf> {
+    if path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return crate::containment::path_for_io_entry(path).ok();
+    }
+    let name = path.file_name()?;
+    let parent = path.parent()?;
+    if parent.as_os_str().is_empty() || !parent.exists() {
+        return Some(path.to_path_buf());
+    }
+    crate::containment::safe_canonicalize(parent)
+        .ok()
+        .map(|parent| parent.join(name))
 }
 
 /// True when `path` or another spelling of the same file is already pending.
@@ -288,16 +313,30 @@ pub(crate) fn read_and_probe(
     if pending.contains_key(&key) {
         // Exact key: keep the stored body. Do not re-read. A root-relative
         // missing path is NotRegularFile on Windows.
-        // Another spelling may hold an empty soft snapshot. Probe this path.
-        // Text, including "", stays true and the pending body is left as-is.
+        // Another spelling may hold an empty soft snapshot. Probe this path
+        // without replacing that body. Text, including "", stays true.
+        // try_read_text_file reports a missing leaf and a real open failure
+        // as the same Unreadable. NotFound keeps the staged body. Any other
+        // read error is invalid_input and keeps the OS text.
         if key != path {
             return match crate::files::try_read_text_file(path) {
+                Ok(_) => Ok(true),
                 Err(
                     crate::files::SoftTextSkip::Binary
                     | crate::files::SoftTextSkip::InvalidUtf8
                     | crate::files::SoftTextSkip::NotRegularFile,
                 ) => Ok(false),
-                Ok(_) | Err(crate::files::SoftTextSkip::Unreadable) => Ok(true),
+                Err(crate::files::SoftTextSkip::Unreadable) => {
+                    if let Err(e) = std::fs::read(path)
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        return Err(crate::exit::InvalidInputError {
+                            msg: format!("failed to read {}: {e}", path.display()),
+                        }
+                        .into());
+                    }
+                    Ok(true)
+                }
             };
         }
         return Ok(true);
