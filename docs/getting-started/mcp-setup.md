@@ -205,14 +205,14 @@ AST tools so `list_tools` stays honest about what is callable.
 | `doc_get` | Read a value by selector path (read-only) |
 | `doc_query` | Query a structured file: has, keys, len, select, or flatten (read-only). Selector optional for keys/len (defaults to `.`). |
 | `doc_diff` | Compare two structured files (read-only) |
-| `search_files` | Search text files for a pattern, including literal, case-insensitive, count, file-only (`files_with_matches` / `files_without_match`), multiline, invert-match, and assert-count modes. Binary and invalid UTF-8 files are skipped on a directory walk. One explicit non-text path fails with `invalid_input` (read-only) |
+| `search_files` | Search text files for a pattern, including literal, case-insensitive, count, file-only (`files_with_matches` / `files_without_match`), multiline, invert-match, and assert-count modes. Binary and invalid UTF-8 files are skipped on a directory walk. One explicit binary file fails with `binary`, and invalid UTF-8 fails with `invalid_encoding` (read-only) |
 | `list_files` | Bounded directory inventory with the same ignore/exclude/glob rules as search (read-only). Prefer this over a second generic filesystem MCP for list/tree. Optional `max_depth` prunes the walk per root (does not enter deeper dirs). `max_results` (default 500) still counts all in-depth matches then truncates and sets `truncated` / `total_matched`. CLI pair: `list-files` |
 | `git_status` | Show uncommitted file changes vs git HEAD (read-only) |
 | `server_info` | Return server identity and workspace root: `cwd`, `surface` (`full`\|`core`), `tool_count`, package `version`, and MCP `protocol_version` (read-only). Use `cwd` before relative path ops |
 | `undo_list` | List apply-mode backup sessions (including nested monorepo roots). Empty tree is `error_kind: no_matches` |
 | `undo_restore` | Preview (default) or restore (`apply: true`) a backup session. Optional `path` restores only those files. Same PathGuard as other MCP writes |
 | `read_file` | Read file contents with optional line range |
-| `replace_text` | Replace text in a text file (literal or regex). Binary and invalid UTF-8 files are skipped on a directory walk. One explicit non-text path fails with `invalid_input` |
+| `replace_text` | Replace text in a text file (literal or regex). Binary and invalid UTF-8 files are skipped on a directory walk. One explicit binary file fails with `binary`, and invalid UTF-8 fails with `invalid_encoding` |
 | `apply_fragment` | Freeform fragment at a required after/before/old anchor; strips Morph-style `// ... existing code ...` markers (no cloud merge). Prefer when the agent has a snippet plus a known placement |
 | `md_upsert_bullet` | Add a bullet under a markdown heading |
 | `md_table_append` | Append a row to a markdown table |
@@ -223,7 +223,7 @@ AST tools so `list_tools` stays honest about what is callable.
 | `md_move_section` | Move a heading section through next same-or-higher heading (same-file or cross-file) |
 | `md_dedupe_headings` | Remove later whole sections with a duplicate heading (second body discarded) |
 | `md_lint` | Lint an AGENTS.md file; returns `{ok, path, issue_count, issues}` (CLI lint-agents --json parity). Branch on `ok`; isError stays false when issues are present |
-| `fix_whitespace` | Fix whitespace and line endings in a text file. Binary and invalid UTF-8 files are skipped on a directory walk. One explicit non-text path fails with `invalid_input` |
+| `fix_whitespace` | Fix whitespace and line endings in a text file. Binary and invalid UTF-8 files are skipped on a directory walk. One explicit binary file fails with `binary`, and invalid UTF-8 fails with `invalid_encoding` |
 | `create_file` | Create a new file with content |
 | `notebook_edit` | Replace one Jupyter cell's source by its cell id. The body is one string, stored as a line array. Does not run the cell |
 | `append_file` | Append content to an existing file |
@@ -446,7 +446,9 @@ command = "/path/to/patchloom"
 args = ["mcp-server", "--log", "/tmp/patchloom-mcp.log"]
 ```
 
-**Claude Desktop / VS Code / Cursor (JSON)** -- use `--log` in the args:
+#### Claude Desktop logging
+
+Use `--log` in the args, or pass `PATCHLOOM_MCP_LOG`. Claude Desktop keeps `mcpServers`:
 
 ```json
 {
@@ -459,11 +461,63 @@ args = ["mcp-server", "--log", "/tmp/patchloom-mcp.log"]
 }
 ```
 
-Or pass the env var (Claude Desktop supports `env` in server config):
+```json
+{
+  "mcpServers": {
+    "patchloom": {
+      "command": "/path/to/patchloom",
+      "args": ["mcp-server"],
+      "env": { "PATCHLOOM_MCP_LOG": "/tmp/patchloom-mcp.log" }
+    }
+  }
+}
+```
+
+#### Cursor logging
+
+Cursor keeps `mcpServers` for both `--log` and `PATCHLOOM_MCP_LOG`:
 
 ```json
 {
   "mcpServers": {
+    "patchloom": {
+      "command": "/path/to/patchloom",
+      "args": ["mcp-server", "--log", "/tmp/patchloom-mcp.log"]
+    }
+  }
+}
+```
+
+```json
+{
+  "mcpServers": {
+    "patchloom": {
+      "command": "/path/to/patchloom",
+      "args": ["mcp-server"],
+      "env": { "PATCHLOOM_MCP_LOG": "/tmp/patchloom-mcp.log" }
+    }
+  }
+}
+```
+
+#### VS Code logging
+
+VS Code logging samples use `servers` for both `--log` and `PATCHLOOM_MCP_LOG`:
+
+```json
+{
+  "servers": {
+    "patchloom": {
+      "command": "/path/to/patchloom",
+      "args": ["mcp-server", "--log", "/tmp/patchloom-mcp.log"]
+    }
+  }
+}
+```
+
+```json
+{
+  "servers": {
     "patchloom": {
       "command": "/path/to/patchloom",
       "args": ["mcp-server"],

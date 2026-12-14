@@ -281,6 +281,27 @@ pub struct ValidateArgs {
     pub lang: Option<String>,
 }
 
+/// Glob root for one AST target.
+///
+/// A file uses its parent. A directory uses the resolved directory.
+/// `cwd.join` is not a prefix of that path when the spelling contains `..`.
+fn resolved_glob_roots(
+    cwd: &std::path::Path,
+    path_arg: &str,
+) -> anyhow::Result<Vec<std::path::PathBuf>> {
+    let target = crate::containment::path_for_io_entry(&cwd.join(path_arg))
+        .map_err(|err| anyhow::anyhow!("failed to resolve path {path_arg}: {err}"))?;
+    let glob_root = if target.is_file() {
+        target
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or(target)
+    } else {
+        target
+    };
+    Ok(vec![glob_root])
+}
+
 pub(super) fn run_validate(args: ValidateArgs, global: &GlobalFlags) -> anyhow::Result<u8> {
     let (cwd, paths) = setup_multi_file(&args.path, global)?;
     let lang_hint = args.lang.as_deref().map(parse_lang_hint).transpose()?;
@@ -355,7 +376,7 @@ pub(super) fn run_validate(args: ValidateArgs, global: &GlobalFlags) -> anyhow::
         }]
     } else {
         let glob_matcher = crate::build_glob_matcher_from_global(global)?;
-        let glob_roots = vec![cwd.join(&args.path)];
+        let glob_roots = resolved_glob_roots(&cwd, &args.path)?;
         crate::par_process_files(&paths, glob_matcher.as_ref(), &glob_roots, |path| {
             let lang = resolve_lang(lang_hint, path);
             if !lang.has_grammar() {
@@ -518,7 +539,7 @@ pub(super) fn run_search(args: SearchArgs, global: &GlobalFlags) -> anyhow::Resu
     }
 
     let glob_matcher = crate::build_glob_matcher_from_global(global)?;
-    let glob_roots = vec![cwd.join(&args.path)];
+    let glob_roots = resolved_glob_roots(&cwd, &args.path)?;
     let file_results: Vec<SearchFileResult> =
         crate::par_process_files(&paths, glob_matcher.as_ref(), &glob_roots, |path| {
             let lang = resolve_lang(lang_hint, path);
@@ -648,7 +669,7 @@ pub(super) fn run_refs(args: RefsArgs, global: &GlobalFlags) -> anyhow::Result<u
         }
     } else {
         let glob_matcher = crate::build_glob_matcher_from_global(global)?;
-        let glob_roots = vec![cwd.join(&args.path)];
+        let glob_roots = resolved_glob_roots(&cwd, &args.path)?;
         let timeout: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
         let per_file_refs: Vec<Vec<crate::ast::refs::SymbolRef>> =
             crate::par_process_files(&paths, glob_matcher.as_ref(), &glob_roots, |path| {
@@ -870,7 +891,10 @@ pub(super) fn run_deps(args: DepsArgs, global: &GlobalFlags) -> anyhow::Result<u
         }
 
         let glob_matcher = crate::build_glob_matcher_from_global(global)?;
-        let glob_roots = vec![cwd.join(&args.path)];
+        // Roots follow the resolved target, same as `ast list`. The lexical
+        // join is not a prefix of that path, so a directory glob drops the
+        // file (#2814).
+        let glob_roots = resolved_glob_roots(&cwd, &args.path)?;
         let timeout: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
         let results: Vec<DepsFileResult> =
             crate::par_process_files(&paths, glob_matcher.as_ref(), &glob_roots, |path| {
@@ -951,6 +975,9 @@ pub(super) fn run_map(args: MapArgs, global: &GlobalFlags) -> anyhow::Result<u8>
     let cwd = global.resolve_cwd()?;
     global.check_paths_contained(&cwd, [args.path.as_str()])?;
     let target = cwd.join(&args.path);
+    // Collapse `..` after a directory symlink before the walk (#2819).
+    let target = crate::containment::path_for_io_entry(&target)
+        .map_err(|err| anyhow::anyhow!("failed to resolve path {}: {err}", args.path))?;
     crate::verbose!(
         "ast map: target={}, max_tokens={}",
         args.path,
@@ -1098,7 +1125,10 @@ pub struct DiffArgs {
 }
 
 /// Path of `target` relative to `cwd`, after both are canonicalized.
-fn repo_relative_path(cwd: &std::path::Path, target: &std::path::Path) -> Option<String> {
+pub(crate) fn repo_relative_path(
+    cwd: &std::path::Path,
+    target: &std::path::Path,
+) -> Option<String> {
     fn rel_string(rel: &std::path::Path) -> Option<String> {
         if rel.as_os_str().is_empty() {
             return None;
@@ -1189,7 +1219,56 @@ mod tests {
     use super::*;
     use crate::cli::global::GlobalFlags;
     use std::fs;
+    use std::path::{Path, PathBuf};
     use tempfile::TempDir;
+
+    /// Five-dot sandbox from the ast `..` tests: `sub` -> `a/b/c/d/e`,
+    /// relative spelling `sub/../../../../../inside.rs`. Lexical collapse
+    /// leaves `proj`. `None` when the directory symlink cannot be created.
+    fn dotdot_inside_fixture(file_name: &str) -> Option<(TempDir, PathBuf, PathBuf, String)> {
+        let sandbox = TempDir::new().unwrap();
+        let mut proj = sandbox.path().to_path_buf();
+        for name in ["d1", "d2", "d3", "d4", "d5", "d6"] {
+            proj.push(name);
+        }
+        proj.push("proj");
+        let nested = proj.join("a").join("b").join("c").join("d").join("e");
+        fs::create_dir_all(&nested).unwrap();
+        let link = proj.join("sub");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&nested, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&nested, &link).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+        if !linked {
+            return None;
+        }
+        let mut rel = PathBuf::from("sub");
+        for _ in 0..5 {
+            rel.push("..");
+        }
+        rel.push(file_name);
+        let lexical = lexical_parent_collapse(&proj.join(&rel));
+        assert!(lexical.starts_with(sandbox.path()) && !lexical.starts_with(&proj));
+        assert!(!lexical.exists(), "lexical collapse must be absent");
+        let spelling = rel.to_string_lossy().replace('\\', "/");
+        Some((sandbox, proj, rel, spelling))
+    }
+
+    fn lexical_parent_collapse(path: &Path) -> PathBuf {
+        let mut out = PathBuf::new();
+        for component in path.components() {
+            match component {
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                std::path::Component::CurDir => {}
+                other => out.push(other),
+            }
+        }
+        out
+    }
 
     #[test]
     fn read_dotdot_through_dir_symlink_reads_resolved_file() {
@@ -1359,6 +1438,294 @@ mod tests {
             code,
             exit::NO_MATCHES,
             "ast deps must open the resolved file and report no imports"
+        );
+    }
+
+    #[test]
+    fn deps_dotdot_glob_uses_resolved_root() {
+        let Some((_sandbox, proj, _rel, _spelling)) = dotdot_inside_fixture("inside.rs") else {
+            return;
+        };
+        let nested = proj.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("inside.rs"), "use std::fs;\n").unwrap();
+        // Six `..` then `proj`: lexical collapse is absent. The resolved
+        // directory is `proj`, so the glob is relative to that root.
+        let mut dir_rel = PathBuf::from("sub");
+        for _ in 0..6 {
+            dir_rel.push("..");
+        }
+        dir_rel.push("proj");
+        let dir_spelling = dir_rel.to_string_lossy().replace('\\', "/");
+        let lexical = lexical_parent_collapse(&proj.join(&dir_rel));
+        assert!(
+            !lexical.exists(),
+            "lexical directory must be absent: {lexical:?}"
+        );
+        let mut global = GlobalFlags {
+            quiet: true,
+            ..GlobalFlags::test_with_cwd(&proj)
+        };
+        // `*.rs` also matches the bare file name. This pattern matches only
+        // the path relative to the resolved directory.
+        global.glob = vec!["nested/*.rs".into()];
+        let code = run_deps(
+            DepsArgs {
+                path: dir_spelling,
+                reverse: false,
+                lang: Some("rust".into()),
+            },
+            &global,
+        )
+        .expect("ast deps must open the resolved directory");
+        assert_eq!(
+            code,
+            exit::SUCCESS,
+            "deps --glob must keep nested/inside.rs under the resolved root, not no_matches"
+        );
+    }
+
+    #[test]
+    fn search_dotdot_glob_uses_resolved_root() {
+        let Some((_sandbox, proj, _rel, _spelling)) = dotdot_inside_fixture("inside.rs") else {
+            return;
+        };
+        let nested = proj.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("inside.rs"), "fn marker() {}\n").unwrap();
+        let mut dir_rel = PathBuf::from("sub");
+        for _ in 0..6 {
+            dir_rel.push("..");
+        }
+        dir_rel.push("proj");
+        let dir_spelling = dir_rel.to_string_lossy().replace('\\', "/");
+        let mut global = GlobalFlags {
+            quiet: true,
+            ..GlobalFlags::test_with_cwd(&proj)
+        };
+        global.glob = vec!["nested/*.rs".into()];
+        let code = run_search(
+            SearchArgs {
+                query: "fn marker() {}".into(),
+                path: dir_spelling,
+                pattern: true,
+                lang: Some("rust".into()),
+                max_results: None,
+            },
+            &global,
+        )
+        .expect("ast search must open the resolved directory");
+        assert_eq!(
+            code,
+            exit::SUCCESS,
+            "search --glob must keep nested/inside.rs under the resolved root, not no_matches"
+        );
+    }
+
+    /// `sub/../../../../../inside.rs` is not a suffix of the resolved file.
+    /// A sole explicit binary (or invalid UTF-8) path must still fail closed
+    /// (#2815), not soft-skip as a one-file directory walk.
+    #[test]
+    fn deps_dotdot_binary_file_is_binary() {
+        let Some((_sandbox, proj, rel, spelling)) = dotdot_inside_fixture("inside.rs") else {
+            return;
+        };
+        fs::write(proj.join("inside.rs"), b"fn marker() {}\0").unwrap();
+        let global = GlobalFlags {
+            json: true,
+            quiet: true,
+            ..GlobalFlags::test_with_cwd(&proj)
+        };
+        let code = run_deps(
+            DepsArgs {
+                path: spelling.clone(),
+                reverse: false,
+                lang: Some("rust".into()),
+            },
+            &global,
+        )
+        .unwrap();
+        assert_eq!(
+            code,
+            exit::FAILURE,
+            "sole dotdot binary file must be binary (exit {}), not no_matches ({})",
+            exit::FAILURE,
+            exit::NO_MATCHES
+        );
+        let resolved = crate::containment::path_for_io_entry(&proj.join(&rel)).unwrap();
+        let err = super::super::common::reject_sole_explicit_non_text(
+            std::slice::from_ref(&resolved),
+            &spelling,
+        )
+        .expect_err("resolved dotdot file must count as the sole explicit path");
+        assert_eq!(
+            crate::fallback::error_kind_str(&err),
+            Some("binary"),
+            "NUL file must be binary, got {err}"
+        );
+
+        fs::write(proj.join("inside.rs"), b"fn \xff marker() {}\n").unwrap();
+        let code = run_deps(
+            DepsArgs {
+                path: spelling.clone(),
+                reverse: false,
+                lang: Some("rust".into()),
+            },
+            &global,
+        )
+        .unwrap();
+        assert_eq!(
+            code,
+            exit::FAILURE,
+            "sole dotdot invalid UTF-8 must be invalid_encoding (exit {}), not no_matches",
+            exit::FAILURE
+        );
+        let err = super::super::common::reject_sole_explicit_non_text(
+            std::slice::from_ref(&resolved),
+            &spelling,
+        )
+        .expect_err("resolved dotdot file must count as the sole explicit path");
+        assert_eq!(
+            crate::fallback::error_kind_str(&err),
+            Some("invalid_encoding"),
+            "non-NUL invalid UTF-8 must be invalid_encoding, got {err}"
+        );
+    }
+
+    fn assert_dotdot_reader_opened(result: anyhow::Result<u8>, command: &str) {
+        match result {
+            Ok(_) => {}
+            Err(err) => {
+                panic!("{command} must open the resolved file, not return not found: {err}")
+            }
+        }
+    }
+
+    #[test]
+    fn validate_dotdot_through_dir_symlink_reads_resolved_file() {
+        let Some((_sandbox, proj, _rel, spelling)) = dotdot_inside_fixture("inside.rs") else {
+            return;
+        };
+        fs::write(proj.join("inside.rs"), "fn marker() {}\n").unwrap();
+        let global = GlobalFlags {
+            quiet: true,
+            ..GlobalFlags::test_with_cwd(&proj)
+        };
+        let result = run_validate(
+            ValidateArgs {
+                path: spelling,
+                lang: Some("rust".into()),
+            },
+            &global,
+        );
+        assert_dotdot_reader_opened(result, "ast validate");
+    }
+
+    #[test]
+    fn search_dotdot_through_dir_symlink_reads_resolved_file() {
+        let Some((_sandbox, proj, _rel, spelling)) = dotdot_inside_fixture("inside.rs") else {
+            return;
+        };
+        fs::write(proj.join("inside.rs"), "fn marker() {}\n").unwrap();
+        let global = GlobalFlags {
+            quiet: true,
+            ..GlobalFlags::test_with_cwd(&proj)
+        };
+        let result = run_search(
+            SearchArgs {
+                query: "fn marker() {}".into(),
+                path: spelling,
+                pattern: true,
+                lang: Some("rust".into()),
+                max_results: None,
+            },
+            &global,
+        );
+        assert_dotdot_reader_opened(result, "ast search");
+    }
+
+    #[test]
+    fn refs_dotdot_through_dir_symlink_reads_resolved_file() {
+        let Some((_sandbox, proj, _rel, spelling)) = dotdot_inside_fixture("inside.rs") else {
+            return;
+        };
+        fs::write(proj.join("inside.rs"), "fn marker() {}\n").unwrap();
+        let global = GlobalFlags {
+            quiet: true,
+            ..GlobalFlags::test_with_cwd(&proj)
+        };
+        let result = run_refs(
+            RefsArgs {
+                symbol: "marker".into(),
+                path: spelling,
+                include_def: true,
+                lang: Some("rust".into()),
+            },
+            &global,
+        );
+        assert_dotdot_reader_opened(result, "ast refs");
+    }
+
+    #[test]
+    fn impact_dotdot_through_dir_symlink_reads_resolved_file() {
+        let Some((_sandbox, proj, _rel, spelling)) = dotdot_inside_fixture("inside.rs") else {
+            return;
+        };
+        fs::write(proj.join("inside.rs"), "fn marker() {}\n").unwrap();
+        let global = GlobalFlags {
+            quiet: true,
+            ..GlobalFlags::test_with_cwd(&proj)
+        };
+        let result = run_impact(
+            ImpactArgs {
+                symbol: "marker".into(),
+                path: spelling,
+                depth: 1,
+                lang: Some("rust".into()),
+            },
+            &global,
+        );
+        assert_dotdot_reader_opened(result, "ast impact");
+    }
+
+    #[test]
+    fn map_dotdot_directory_lists_resolved_file() {
+        let Some((_sandbox, proj, _rel, _spelling)) = dotdot_inside_fixture("inside.rs") else {
+            return;
+        };
+        fs::write(proj.join("inside.rs"), "fn marker() {}\n").unwrap();
+        // Six `..` then `proj`: lexical collapse is `d1/proj` (absent).
+        // Following `sub` lands on the real project directory.
+        let mut dir_rel = PathBuf::from("sub");
+        for _ in 0..6 {
+            dir_rel.push("..");
+        }
+        dir_rel.push("proj");
+        let dir_spelling = dir_rel.to_string_lossy().replace('\\', "/");
+        let lexical = lexical_parent_collapse(&proj.join(&dir_rel));
+        assert!(
+            !lexical.exists(),
+            "lexical directory must be absent: {lexical:?}"
+        );
+        assert_ne!(lexical, proj);
+        let global = GlobalFlags {
+            quiet: true,
+            ..GlobalFlags::test_with_cwd(&proj)
+        };
+        let code = run_map(
+            MapArgs {
+                path: dir_spelling,
+                max_tokens: 1024,
+                focus: Vec::new(),
+                boost: Vec::new(),
+            },
+            &global,
+        )
+        .expect("ast map must open the resolved directory");
+        assert_eq!(
+            code,
+            exit::SUCCESS,
+            "map of the resolved project must list inside.rs"
         );
     }
 

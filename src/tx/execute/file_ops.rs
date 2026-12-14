@@ -16,14 +16,15 @@ pub(crate) fn execute_file_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::R
             // The joined spelling is not a safe open path on Windows.
             let file_path = crate::containment::path_for_io_entry(&file_path)?;
             use crate::ops::file::{is_followed_content_file, path_entry_exists};
-            if tx.deletions.contains(&file_path) {
+            let pending_key = super::same_file_pending_key(tx.pending, &file_path);
+            if tx.deletions.contains(&file_path) || tx.deletions.contains(&pending_key) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::NotFound,
                     format!("file was deleted earlier in this transaction: {path}"),
                 )
                 .into());
             }
-            if !tx.pending.contains_key(&file_path) {
+            if !tx.pending.contains_key(&pending_key) {
                 if !path_entry_exists(&file_path) {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::NotFound,
@@ -54,14 +55,15 @@ pub(crate) fn execute_file_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::R
             // safe open path on Windows.
             let file_path = crate::containment::path_for_io_entry(&file_path)?;
             use crate::ops::file::{is_followed_content_file, path_entry_exists};
-            if tx.deletions.contains(&file_path) {
+            let pending_key = super::same_file_pending_key(tx.pending, &file_path);
+            if tx.deletions.contains(&file_path) || tx.deletions.contains(&pending_key) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::NotFound,
                     format!("file was deleted earlier in this transaction: {path}"),
                 )
                 .into());
             }
-            if !tx.pending.contains_key(&file_path) {
+            if !tx.pending.contains_key(&pending_key) {
                 if !path_entry_exists(&file_path) {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::NotFound,
@@ -120,7 +122,7 @@ pub(crate) fn execute_file_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::R
                 // need no remove+recreate loop (#1962). PathGuard still applies
                 // at plan entry; hardlink-preserving write stays on commit path.
                 // path_entry_exists covers dangling symlink entries.
-                if tx.pending.contains_key(&file_path) || path_entry_exists(&file_path) {
+                if super::pending_has(tx.pending, &file_path) || path_entry_exists(&file_path) {
                     let _ = read_file_content_for_force_create(
                         tx.pending,
                         tx.existed_before,
@@ -129,10 +131,11 @@ pub(crate) fn execute_file_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::R
                 }
                 tx.write_file(&file_path, content.clone());
             } else {
-                let exists_in_tx =
-                    tx.pending.contains_key(&file_path) && !tx.deletions.contains(&file_path);
-                if exists_in_tx
-                    || (!tx.deletions.contains(&file_path) && path_entry_exists(&file_path))
+                let pending_key = super::same_file_pending_key(tx.pending, &file_path);
+                let deleted =
+                    tx.deletions.contains(&pending_key) || tx.deletions.contains(&file_path);
+                if !deleted
+                    && (tx.pending.contains_key(&pending_key) || path_entry_exists(&file_path))
                 {
                     return Err(crate::exit::AlreadyExistsError {
                         msg: crate::ops::file::already_exists_overwrite_message(
@@ -161,7 +164,8 @@ pub(crate) fn execute_file_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::R
             if crate::ops::file::path_entry_exists(&file_path) {
                 crate::ops::file::ensure_unlinkable_not_directory(&file_path, path)?;
             }
-            let created_in_tx = match tx.pending.get(&file_path) {
+            let pending_key = super::same_file_pending_key(tx.pending, &file_path);
+            let created_in_tx = match tx.pending.get(&pending_key) {
                 Some((original, _)) => {
                     original.is_empty() && !crate::ops::file::path_entry_exists(&file_path)
                 }
@@ -220,11 +224,12 @@ pub(crate) fn execute_file_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::R
             };
 
             if created_in_tx {
-                tx.pending.remove(&file_path);
-                tx.deletions.remove(&file_path);
+                tx.pending.remove(&pending_key);
+                tx.deletions.remove(&pending_key);
             } else {
                 tx.write_file(&file_path, String::new());
-                tx.deletions.insert(file_path.clone());
+                let stored = super::same_file_pending_key(tx.pending, &file_path);
+                tx.deletions.insert(stored);
             }
             // Deleting a rename dest must drop the full chain back to the
             // root and keep the root as a deletion so commit does not
@@ -240,7 +245,8 @@ pub(crate) fn execute_file_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::R
             let src_path = crate::containment::path_for_io_entry(&tx.cwd.join(from))?;
             let dst_path = crate::containment::path_for_io_entry(&tx.cwd.join(to))?;
 
-            if tx.deletions.contains(&src_path) {
+            let src_deleted_key = super::same_file_pending_key(tx.pending, &src_path);
+            if tx.deletions.contains(&src_path) || tx.deletions.contains(&src_deleted_key) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::NotFound,
                     format!("source file was deleted earlier in this transaction: {from}"),
@@ -324,9 +330,11 @@ pub(crate) fn execute_file_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::R
             // Check destination does not already exist (unless force or
             // case-only rename on case-insensitive FS).
             if !force && !case_only {
-                let dst_exists = (tx.pending.contains_key(&dst_path)
-                    && !tx.deletions.contains(&dst_path))
-                    || (!tx.deletions.contains(&dst_path) && dst_kind.exists());
+                let dst_key = super::same_file_pending_key(tx.pending, &dst_path);
+                let dst_deleted =
+                    tx.deletions.contains(&dst_path) || tx.deletions.contains(&dst_key);
+                let dst_exists =
+                    !dst_deleted && (tx.pending.contains_key(&dst_key) || dst_kind.exists());
                 if dst_exists {
                     return Err(crate::exit::AlreadyExistsError {
                         msg: format!("destination already exists: {to} (use force to overwrite)"),
@@ -339,7 +347,10 @@ pub(crate) fn execute_file_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::R
             // existed_before is populated and commit uses atomic_write (not
             // atomic_create_new which would fail on existing files). Soft-load
             // non-text / special-node dest the same way as source (#2031 / #2091).
-            if (*force || case_only) && !tx.pending.contains_key(&dst_path) && dst_kind.exists() {
+            if (*force || case_only)
+                && !super::pending_has(tx.pending, &dst_path)
+                && dst_kind.exists()
+            {
                 let _ = read_file_content_for_path_op(
                     tx.pending,
                     tx.existed_before,
@@ -369,7 +380,10 @@ pub(crate) fn execute_file_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::R
             let src_is_rename_dest = tx.renames.iter().any(|(_, to)| to == &src_path);
             // Treat a dest deleted earlier in this plan as not on disk so
             // the fs::rename pair is recorded (#2497).
-            let dst_on_disk = dst_kind.exists() && !tx.deletions.contains(&dst_path);
+            let dst_deleted_key = super::same_file_pending_key(tx.pending, &dst_path);
+            let dst_on_disk = dst_kind.exists()
+                && !tx.deletions.contains(&dst_path)
+                && !tx.deletions.contains(&dst_deleted_key);
             if case_only {
                 if src_on_disk || src_is_rename_dest {
                     tx.renames.push((src_path.clone(), dst_path.clone()));
@@ -380,24 +394,28 @@ pub(crate) fn execute_file_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::R
                 tx.renames.push((src_path.clone(), dst_path.clone()));
             }
 
-            let src_soft = tx.soft_non_text.contains(&src_path);
+            let src_key = super::same_file_pending_key(tx.pending, &src_path);
+            let src_soft =
+                tx.soft_non_text.contains(&src_key) || tx.soft_non_text.contains(&src_path);
             // Write content to destination.
             tx.write_file(&dst_path, content);
             if src_soft {
-                tx.soft_non_text.insert(dst_path.clone());
+                let dst_key = super::same_file_pending_key(tx.pending, &dst_path);
+                tx.soft_non_text.insert(dst_key);
             }
 
             // Delete source (same logic as file.delete for tx-created files).
-            let created_in_tx = match tx.pending.get(&src_path) {
+            let src_key = super::same_file_pending_key(tx.pending, &src_path);
+            let created_in_tx = match tx.pending.get(&src_key) {
                 Some((original, _)) => original.is_empty() && !src_kind.exists(),
                 None => false,
             };
             if created_in_tx {
-                tx.pending.remove(&src_path);
-                tx.deletions.remove(&src_path);
+                tx.pending.remove(&src_key);
+                tx.deletions.remove(&src_key);
             } else {
                 tx.write_file(&src_path, String::new());
-                tx.deletions.insert(src_path);
+                tx.deletions.insert(src_key);
             }
         }
 

@@ -11,6 +11,7 @@ pub(crate) use common::{
 };
 pub use common::{filter_symbols, parse_kind_filter};
 pub(crate) use mutate_extra::{parse_reorder_order, parse_split_targets};
+pub(crate) use query::repo_relative_path;
 
 use crate::cli::global::GlobalFlags;
 use clap::{Args, Subcommand};

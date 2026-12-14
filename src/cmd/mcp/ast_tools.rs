@@ -17,6 +17,15 @@ use super::{
     PatchloomService, exit_code_to_result, no_results, validate_content_size, validate_param_size,
 };
 
+/// Path to read after `check_path` on the caller spelling.
+///
+/// `cwd.join` keeps `..`. That spelling is not the file Windows opens (#2819).
+fn resolved_read_target(cwd: &std::path::Path, path: &str) -> Result<std::path::PathBuf, McpError> {
+    crate::containment::path_for_io_entry(&cwd.join(path)).map_err(|err| {
+        McpError::invalid_params(format!("failed to resolve path {path}: {err}"), None)
+    })
+}
+
 /// Parse an optional lang hint. Unknown tokens are a tool envelope
 /// (`invalid_input`), not JSON-RPC `invalid_params`.
 fn parse_optional_lang(
@@ -50,7 +59,7 @@ pub(super) fn handle_ast_list(
 ) -> Result<CallToolResult, McpError> {
     svc.check_path(&p.path)?;
     let cwd = svc.cwd().to_path_buf();
-    let target = cwd.join(&p.path);
+    let target = resolved_read_target(&cwd, &p.path)?;
     let lang_hint = match parse_optional_lang(p.lang.as_deref()) {
         Ok(lang) => lang,
         Err(r) => return *r,
@@ -177,7 +186,7 @@ pub(super) fn handle_ast_read(
     svc.check_path(&p.path)?;
     validate_param_size("symbol", &p.symbol)?;
     let cwd = svc.cwd().to_path_buf();
-    let target = cwd.join(&p.path);
+    let target = resolved_read_target(&cwd, &p.path)?;
 
     let lang_hint = match parse_optional_lang(p.lang.as_deref()) {
         Ok(lang) => lang,
@@ -272,7 +281,7 @@ pub(super) fn handle_ast_rename(
         return exit_code_to_result(exit::NO_MATCHES, "", "old and new are identical.");
     }
     let cwd = svc.cwd().to_path_buf();
-    let target = cwd.join(&p.path);
+    let target = resolved_read_target(&cwd, &p.path)?;
     let lang_hint = match parse_optional_lang(p.lang.as_deref()) {
         Ok(lang) => lang,
         Err(r) => return *r,
@@ -295,30 +304,31 @@ pub(super) fn handle_ast_rename(
 
     // Pre-filter to files with matches (parallel, same as CLI ast rename),
     // build one AstRename op per file, then tx engine for backup/rollback (#1100).
+    // `strip_prefix(cwd)` keeps a canonical path when cwd is a symlink.
+    // The plan path has to stay repo-relative so check_path and the tx
+    // change path see the same name diff uses.
+    let outside = |path: &std::path::Path| {
+        McpError::invalid_params(
+            format!("path {} is outside the working directory", path.display()),
+            None,
+        )
+    };
     for path in &paths {
-        let rel = path
-            .strip_prefix(&cwd)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .into_owned();
+        let rel = crate::cmd::ast::repo_relative_path(&cwd, path).ok_or_else(|| outside(path))?;
         svc.check_path(&rel)?;
     }
 
     let old = p.old.as_str();
     let new = p.new.as_str();
     let lang_cli = p.lang.clone();
-    let rename_op = |path: &std::path::Path| -> crate::plan::Operation {
-        let rel = path
-            .strip_prefix(&cwd)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .into_owned();
-        crate::plan::Operation::AstRename {
+    let rename_op = |path: &std::path::Path| -> Option<crate::plan::Operation> {
+        let rel = crate::cmd::ast::repo_relative_path(&cwd, path)?;
+        Some(crate::plan::Operation::AstRename {
             path: rel,
             old: old.to_string(),
             new: new.to_string(),
             lang: lang_cli.clone(),
-        }
+        })
     };
     let unreadable = std::sync::Mutex::new(Vec::<String>::new());
     let operations: Vec<crate::plan::Operation> =
@@ -344,7 +354,12 @@ pub(super) fn handle_ast_rename(
                                 None,
                             ));
                         }
-                        Ok(true) => vec![rename_op(sole)],
+                        Ok(true) => {
+                            let Some(op) = rename_op(sole) else {
+                                return Err(outside(sole));
+                            };
+                            vec![op]
+                        }
                         Ok(false) => Vec::new(),
                     }
                 }
@@ -400,7 +415,7 @@ pub(super) fn handle_ast_rename(
                 if !has_match {
                     return None;
                 }
-                Some(rename_op(path))
+                rename_op(path)
             })
         };
 
@@ -439,7 +454,7 @@ pub(super) fn handle_ast_validate(
 ) -> Result<CallToolResult, McpError> {
     svc.check_path(&p.path)?;
     let cwd = svc.cwd().to_path_buf();
-    let target = cwd.join(&p.path);
+    let target = resolved_read_target(&cwd, &p.path)?;
     let lang_hint = match parse_optional_lang(p.lang.as_deref()) {
         Ok(lang) => lang,
         Err(r) => return *r,
@@ -554,7 +569,7 @@ pub(super) fn handle_ast_search(
     svc.check_path(&p.path)?;
     validate_param_size("query", &p.query)?;
     let cwd = svc.cwd().to_path_buf();
-    let target = cwd.join(&p.path);
+    let target = resolved_read_target(&cwd, &p.path)?;
     let lang_hint = match parse_optional_lang(p.lang.as_deref()) {
         Ok(lang) => lang,
         Err(r) => return *r,
@@ -742,7 +757,7 @@ pub(super) fn handle_ast_refs(
     svc.check_path(&p.path)?;
     validate_param_size("symbol", &p.symbol)?;
     let cwd = svc.cwd().to_path_buf();
-    let target = cwd.join(&p.path);
+    let target = resolved_read_target(&cwd, &p.path)?;
     let lang_hint = match parse_optional_lang(p.lang.as_deref()) {
         Ok(lang) => lang,
         Err(r) => return *r,
@@ -848,7 +863,7 @@ pub(super) fn handle_ast_deps(
 ) -> Result<CallToolResult, McpError> {
     svc.check_path(&p.path)?;
     let cwd = svc.cwd().to_path_buf();
-    let target = cwd.join(&p.path);
+    let target = resolved_read_target(&cwd, &p.path)?;
     let lang_hint = match parse_optional_lang(p.lang.as_deref()) {
         Ok(lang) => lang,
         Err(r) => return *r,
@@ -1045,7 +1060,7 @@ pub(super) fn handle_ast_map(
         validate_param_size("boost", s)?;
     }
     let cwd = svc.cwd().to_path_buf();
-    let target = cwd.join(&p.path);
+    let target = resolved_read_target(&cwd, &p.path)?;
 
     if !target.is_dir() {
         return Err(McpError::invalid_params(
@@ -1115,18 +1130,28 @@ pub(super) fn handle_ast_diff(
         validate_param_size("to", to)?;
     }
     let cwd = svc.cwd().to_path_buf();
-    let target = cwd.join(&p.path);
+    let target = resolved_read_target(&cwd, &p.path)?;
     let lang_hint = match parse_optional_lang(p.lang.as_deref()) {
         Ok(lang) => lang,
         Err(r) => return *r,
     };
     let lang = lang_hint.unwrap_or_else(|| crate::ast::Language::from_path(&target));
+    // Git stores the resolved name, not the `..` spelling (#2819).
+    let git_path = crate::cmd::ast::repo_relative_path(&cwd, &target).ok_or_else(|| {
+        McpError::invalid_params(
+            format!(
+                "failed to resolve path {}: outside the working directory",
+                p.path
+            ),
+            None,
+        )
+    })?;
 
-    let old_source = crate::cmd::ast::get_git_file_content(&cwd, &p.path, &p.from)
+    let old_source = crate::cmd::ast::get_git_file_content(&cwd, &git_path, &p.from)
         .map_err(|e| McpError::internal_error(format!("{e}"), None))?;
 
     let new_source = if let Some(ref to_ref) = p.to {
-        crate::cmd::ast::get_git_file_content(&cwd, &p.path, to_ref)
+        crate::cmd::ast::get_git_file_content(&cwd, &git_path, to_ref)
             .map_err(|e| McpError::internal_error(format!("{e}"), None))?
     } else {
         // Strict sole-path (#1894): working-tree binary / invalid UTF-8.
@@ -1176,7 +1201,7 @@ pub(super) fn handle_ast_impact(
     svc.check_path(&p.path)?;
     validate_param_size("symbol", &p.symbol)?;
     let cwd = svc.cwd().to_path_buf();
-    let target = cwd.join(&p.path);
+    let target = resolved_read_target(&cwd, &p.path)?;
 
     let global = GlobalFlags::with_cwd(&cwd);
     let paths = crate::cmd::ast::resolve_target_paths(&target, &p.path, &global)
@@ -1321,7 +1346,7 @@ pub(super) fn handle_ast_imports(
     // List-only mode (no mutation)
     if p.add.is_none() && p.remove.is_none() && !p.dedupe {
         let cwd = svc.cwd().to_path_buf();
-        let target = cwd.join(&p.path);
+        let target = resolved_read_target(&cwd, &p.path)?;
         let lang_hint = match parse_optional_lang(p.lang.as_deref()) {
             Ok(lang) => lang,
             Err(r) => return *r,
@@ -1476,6 +1501,226 @@ mod tests {
             ContentBlock::Text(t) => t.text.clone(),
             other => panic!("expected text content, got {other:?}"),
         }
+    }
+
+    /// Same five-dot sandbox as the CLI `..` readers. `None` when the
+    /// directory symlink cannot be created. Lexical collapse of the
+    /// returned spelling is not the file.
+    fn dotdot_inside_service() -> Option<(TempDir, PatchloomService, String)> {
+        let sandbox = TempDir::new().unwrap();
+        let mut proj = sandbox.path().to_path_buf();
+        for name in ["d1", "d2", "d3", "d4", "d5", "d6"] {
+            proj.push(name);
+        }
+        proj.push("proj");
+        let nested = proj.join("a").join("b").join("c").join("d").join("e");
+        std::fs::create_dir_all(&nested).unwrap();
+        let link = proj.join("sub");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&nested, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&nested, &link).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+        if !linked {
+            return None;
+        }
+        let mut rel = std::path::PathBuf::from("sub");
+        for _ in 0..5 {
+            rel.push("..");
+        }
+        rel.push("inside.rs");
+        let lexical = {
+            let mut out = std::path::PathBuf::new();
+            for component in proj.join(&rel).components() {
+                match component {
+                    std::path::Component::ParentDir => {
+                        out.pop();
+                    }
+                    std::path::Component::CurDir => {}
+                    other => out.push(other),
+                }
+            }
+            out
+        };
+        assert!(lexical.starts_with(sandbox.path()) && !lexical.starts_with(&proj));
+        assert!(!lexical.exists(), "lexical collapse must be absent");
+        let spelling = rel.to_string_lossy().replace('\\', "/");
+        let svc = PatchloomService::new(proj, None).unwrap();
+        Some((sandbox, svc, spelling))
+    }
+
+    #[test]
+    fn ast_rename_dotdot_plan_path_is_repo_relative() {
+        let Some((_sandbox, svc, spelling)) = dotdot_inside_service() else {
+            return;
+        };
+        let real = svc.cwd().join("inside.rs");
+        std::fs::write(&real, "fn marker() {}\n").unwrap();
+        let canonical = crate::containment::safe_canonicalize(&real).unwrap();
+        let link_dir = TempDir::new().unwrap();
+        let cwd_link = link_dir.path().join("cwd");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(svc.cwd(), &cwd_link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(svc.cwd(), &cwd_link).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+        if !linked {
+            return;
+        }
+        let svc = PatchloomService::new(cwd_link, None).unwrap();
+        let result = handle_ast_rename(
+            &svc,
+            AstRenameParams {
+                path: spelling,
+                old: "marker".into(),
+                new: "marked".into(),
+                lang: Some("rust".into()),
+            },
+        )
+        .expect("ast_rename must accept the resolved relative path");
+        let text = extract_text(&result);
+        let value: serde_json::Value =
+            serde_json::from_str(&text).unwrap_or_else(|err| panic!("rename JSON: {err}: {text}"));
+        let empty = Vec::new();
+        let paths: Vec<&str> = value["changes"]
+            .as_array()
+            .unwrap_or(&empty)
+            .iter()
+            .filter_map(|row| row["path"].as_str())
+            .collect();
+        assert!(
+            paths.iter().all(|path| *path == "inside.rs"),
+            "AstRename path must be the repo-relative name, not absolute: {paths:?} canonical {}",
+            canonical.display()
+        );
+        let body = std::fs::read_to_string(&real).unwrap();
+        assert!(body.contains("fn marked"), "{body}");
+    }
+
+    #[test]
+    fn ast_list_dotdot_opens_resolved_file() {
+        let Some((_sandbox, svc, spelling)) = dotdot_inside_service() else {
+            return;
+        };
+        std::fs::write(svc.cwd().join("inside.rs"), "fn marker() {}\n").unwrap();
+        let result = handle_ast_list(
+            &svc,
+            AstListParams {
+                path: spelling,
+                kind: None,
+                lang: Some("rust".into()),
+            },
+        )
+        .expect("ast_list must open the resolved file");
+        let text = extract_text(&result);
+        assert!(
+            text.contains("marker"),
+            "ast_list must list inside.rs, got {text}"
+        );
+    }
+
+    #[test]
+    fn ast_read_dotdot_opens_resolved_file() {
+        let Some((_sandbox, svc, spelling)) = dotdot_inside_service() else {
+            return;
+        };
+        std::fs::write(svc.cwd().join("inside.rs"), "fn marker() {}\n").unwrap();
+        let result = handle_ast_read(
+            &svc,
+            AstReadParams {
+                path: spelling,
+                symbol: "marker".into(),
+                context: 0,
+                lang: Some("rust".into()),
+            },
+        )
+        .expect("ast_read must open the resolved file");
+        let text = extract_text(&result);
+        assert!(
+            text.contains("marker"),
+            "ast_read must read inside.rs, got {text}"
+        );
+    }
+
+    #[test]
+    fn ast_deps_dotdot_opens_resolved_file() {
+        let Some((_sandbox, svc, spelling)) = dotdot_inside_service() else {
+            return;
+        };
+        std::fs::write(
+            svc.cwd().join("inside.rs"),
+            "use std::fs;\nfn marker() {}\n",
+        )
+        .unwrap();
+        let result = handle_ast_deps(
+            &svc,
+            AstDepsParams {
+                path: spelling,
+                reverse: false,
+                lang: Some("rust".into()),
+            },
+        )
+        .expect("ast_deps must open the resolved file");
+        let text = extract_text(&result);
+        assert!(
+            text.contains("std::fs"),
+            "ast_deps must read imports from inside.rs, got {text}"
+        );
+    }
+
+    #[test]
+    fn ast_diff_dotdot_uses_repo_relative_resolved_name() {
+        let Some((_sandbox, svc, spelling)) = dotdot_inside_service() else {
+            return;
+        };
+        let proj = svc.cwd();
+        std::fs::write(proj.join("inside.rs"), "fn marker() {}\n").unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(proj)
+                .env("GIT_AUTHOR_NAME", "CI")
+                .env("GIT_AUTHOR_EMAIL", "ci@example.com")
+                .env("GIT_COMMITTER_NAME", "CI")
+                .env("GIT_COMMITTER_EMAIL", "ci@example.com")
+                .output()
+                .expect("git command failed to spawn")
+        };
+        let init = git(&["init", "-q"]);
+        assert!(
+            init.status.success(),
+            "git init failed: {}",
+            String::from_utf8_lossy(&init.stderr)
+        );
+        let add = git(&["add", "-A"]);
+        assert!(
+            add.status.success(),
+            "git add failed: {}",
+            String::from_utf8_lossy(&add.stderr)
+        );
+        let commit = git(&["commit", "-q", "-m", "init"]);
+        assert!(
+            commit.status.success(),
+            "git commit failed: {}",
+            String::from_utf8_lossy(&commit.stderr)
+        );
+        let result = handle_ast_diff(
+            &svc,
+            AstDiffParams {
+                path: spelling,
+                from: "HEAD".into(),
+                to: None,
+                lang: Some("rust".into()),
+            },
+        )
+        .expect("ast_diff must open inside.rs, not the dotdot spelling");
+        let text = extract_text(&result);
+        assert!(
+            text.contains("No structural changes"),
+            "git path must be inside.rs, got {text}"
+        );
     }
 
     const RUST_SAMPLE: &str = r#"

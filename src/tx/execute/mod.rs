@@ -100,6 +100,35 @@ pub(crate) fn enforce_guard_for_op(
 // Pending file changes
 // ---------------------------------------------------------------------------
 
+/// Pending key for `path`.
+///
+/// An exact hit wins, so two plain edits keep the `cwd.join` spelling
+/// (#2632). When that key is missing, reuse an existing pending key that
+/// is the same file: both exist and canonicalize equal. The scan is over
+/// the plan's pending set (#2821). Do not canonicalize a new key.
+pub(crate) fn same_file_pending_key(
+    pending: &HashMap<PathBuf, (String, String)>,
+    path: &Path,
+) -> PathBuf {
+    if pending.contains_key(path) || !path.exists() {
+        return path.to_path_buf();
+    }
+    let Ok(want) = crate::containment::safe_canonicalize(path) else {
+        return path.to_path_buf();
+    };
+    for key in pending.keys() {
+        if key.exists() && crate::containment::safe_canonicalize(key).ok().as_ref() == Some(&want) {
+            return key.clone();
+        }
+    }
+    path.to_path_buf()
+}
+
+/// True when `path` or another spelling of the same file is already pending.
+pub(crate) fn pending_has(pending: &HashMap<PathBuf, (String, String)>, path: &Path) -> bool {
+    pending.contains_key(&same_file_pending_key(pending, path))
+}
+
 /// Read file content from the pending map or from disk under **Strict** policy.
 ///
 /// Disk loads use [`crate::files::load_text_strict`] so sole-path MCP/tx/api
@@ -113,14 +142,15 @@ pub(crate) fn read_file_content<'a>(
     existed_before: &mut HashSet<PathBuf>,
     path: &Path,
 ) -> anyhow::Result<&'a str> {
-    match pending.entry(path.to_path_buf()) {
+    let path = same_file_pending_key(pending, path);
+    match pending.entry(path) {
         Entry::Occupied(entry) => Ok(&entry.into_mut().1),
         Entry::Vacant(entry) => {
             // Callers pass already-resolved paths (cwd.join(rel_path)),
             // so read directly without double-joining (#385).
-            let display = path.display().to_string();
-            let content = crate::files::load_text_strict(path, &display)?;
-            existed_before.insert(path.to_path_buf());
+            let display = entry.key().display().to_string();
+            let content = crate::files::load_text_strict(entry.key(), &display)?;
+            existed_before.insert(entry.key().clone());
             Ok(&entry.insert((content.clone(), content)).1)
         }
     }
@@ -141,7 +171,8 @@ pub(crate) fn read_file_content_for_force_create<'a>(
 ) -> anyhow::Result<&'a str> {
     use crate::ops::file::{PathEntryKind, classify_path_entry};
 
-    match pending.entry(path.to_path_buf()) {
+    let key = same_file_pending_key(pending, path);
+    match pending.entry(key) {
         Entry::Occupied(entry) => Ok(&entry.into_mut().1),
         Entry::Vacant(entry) => {
             let display = path.display().to_string();
@@ -193,7 +224,8 @@ pub(crate) fn read_file_content_for_path_op<'a>(
 ) -> anyhow::Result<&'a str> {
     use crate::ops::file::{PathEntryKind, classify_path_entry};
 
-    match pending.entry(path.to_path_buf()) {
+    let key = same_file_pending_key(pending, path);
+    match pending.entry(key) {
         Entry::Occupied(entry) => Ok(&entry.into_mut().1),
         Entry::Vacant(entry) => {
             let display = path.display().to_string();
@@ -242,7 +274,7 @@ pub(crate) fn read_file_content_for_path_op<'a>(
 /// Soft content load for multi-path scans (#1894 / SoftTextSkip).
 ///
 /// Returns `Ok(true)` if the file is text (content stored in pending),
-/// `Ok(false)` if content SoftSkip (binary / invalid UTF-8).
+/// `Ok(false)` if content SoftSkip (binary / invalid UTF-8 / not a regular file).
 /// **Unreadable IO is hard `Err`** (plan ops name paths intentionally; do not
 /// soft-mask permission failures as “no text”). Matches
 /// [`crate::files::try_read_text_file`] content policy; directory CLI walks
@@ -252,8 +284,23 @@ pub(crate) fn read_and_probe(
     existed_before: &mut HashSet<PathBuf>,
     path: &Path,
 ) -> anyhow::Result<bool> {
-    if pending.contains_key(path) {
-        return Ok(true); // already loaded, not binary
+    let key = same_file_pending_key(pending, path);
+    if pending.contains_key(&key) {
+        // Exact key: keep the stored body. Do not re-read. A root-relative
+        // missing path is NotRegularFile on Windows.
+        // Another spelling may hold an empty soft snapshot. Probe this path.
+        // Text, including "", stays true and the pending body is left as-is.
+        if key != path {
+            return match crate::files::try_read_text_file(path) {
+                Err(
+                    crate::files::SoftTextSkip::Binary
+                    | crate::files::SoftTextSkip::InvalidUtf8
+                    | crate::files::SoftTextSkip::NotRegularFile,
+                ) => Ok(false),
+                Ok(_) | Err(crate::files::SoftTextSkip::Unreadable) => Ok(true),
+            };
+        }
+        return Ok(true);
     }
     if path.exists() && !path.is_file() {
         return Err(crate::exit::InvalidInputError {
@@ -300,36 +347,56 @@ pub(crate) fn update_file_content(
     write_targets: &mut HashSet<PathBuf>,
     path: &Path,
     new_content: String,
-) {
-    deletions.remove(path);
-    write_targets.insert(path.to_path_buf());
-    if let Some((_, current)) = pending.get_mut(path) {
+) -> PathBuf {
+    let path = same_file_pending_key(pending, path);
+    deletions.remove(&path);
+    write_targets.insert(path.clone());
+    if let Some((_, current)) = pending.get_mut(&path) {
         *current = new_content;
     } else {
-        pending.insert(path.to_path_buf(), (String::new(), new_content));
+        pending.insert(path.clone(), (String::new(), new_content));
     }
+    path
 }
 
 impl TxState<'_> {
     /// Write pending content and clear tidy policy-finalized state for the path
     /// so commit-time write_policy can re-apply after non-tidy writers (#1847).
     pub(crate) fn write_file(&mut self, path: &Path, new_content: String) {
+        let prior = same_file_pending_key(self.pending, path);
         self.policy_finalized.remove(path);
+        self.policy_finalized.remove(&prior);
         // Keep rename pairs when a later create resurrects the source
         // (#2498). Commit renames first, then writes the new source.
-        update_file_content(
+        // An empty write is the soft snapshot (delete / rename source).
+        // Dropping the flag makes the next expected_sha256 hash "" (#2813).
+        // The flag lives on the pending key, which may not be `path`.
+        let keep_soft = new_content.is_empty()
+            && (self.soft_non_text.contains(path) || self.soft_non_text.contains(&prior));
+        let stored = update_file_content(
             self.pending,
             self.deletions,
             self.write_targets,
             path,
             new_content,
         );
-        self.soft_non_text.remove(path);
+        if keep_soft {
+            self.soft_non_text.remove(path);
+            if prior != stored {
+                self.soft_non_text.remove(&prior);
+            }
+            self.soft_non_text.insert(stored);
+        } else {
+            self.soft_non_text.remove(path);
+            self.soft_non_text.remove(&prior);
+            self.soft_non_text.remove(&stored);
+        }
     }
 
     /// Content ops must not treat a path-only soft-load as empty text (#2499).
     pub(crate) fn refuse_soft_non_text(&self, path: &Path, display: &str) -> anyhow::Result<()> {
-        if self.soft_non_text.contains(path) {
+        let key = same_file_pending_key(self.pending, path);
+        if self.soft_non_text.contains(path) || self.soft_non_text.contains(&key) {
             return Err(crate::exit::BinaryError {
                 msg: format!("target is a binary file: {display}"),
             }
@@ -340,10 +407,11 @@ impl TxState<'_> {
 
     /// Path is still visible to `if_exists`: staged (and not deleted) or on disk.
     pub(crate) fn path_present_for_if_exists(&self, file_path: &Path) -> bool {
-        if self.deletions.contains(file_path) {
+        let key = same_file_pending_key(self.pending, file_path);
+        if self.deletions.contains(file_path) || self.deletions.contains(&key) {
             return false;
         }
-        self.pending.contains_key(file_path) || crate::ops::file::path_entry_exists(file_path)
+        self.pending.contains_key(&key) || crate::ops::file::path_entry_exists(file_path)
     }
 }
 
@@ -377,8 +445,9 @@ pub(crate) fn flush_doc_cache_entry(
         &cached.format,
     )
     .map_err(|e| path_err(&display)(e))?;
+    let stored = update_file_content(pending, deletions, write_targets, &path, new_content);
     policy_finalized.remove(&path);
-    update_file_content(pending, deletions, write_targets, &path, new_content);
+    policy_finalized.remove(&stored);
     Ok(())
 }
 
@@ -617,15 +686,14 @@ pub(crate) fn execute_read_op(
     let file_path = tx.cwd.join(path);
     // Collapse `..` after a directory symlink before the read.
     let file_path = resolve_io_entry(&file_path, path)?;
-    // Ensure file is loaded into pending (mutable borrow), then release it.
-    read_file_content(tx.pending, tx.existed_before, &file_path)?;
-    // Re-borrow immutably to avoid cloning the entire file content.
-    let content = &tx.pending[&file_path].1;
+    // Own the string. The pending key may be another spelling of this file,
+    // so indexing `file_path` panics after a `..` edit (#2821).
+    let content = read_file_content(tx.pending, tx.existed_before, &file_path)?.to_string();
     // Fast path: no line range requested, preserve raw content exactly and avoid
     // rebuilding lines. This matches the standalone `read` command contract.
     let sha256 = crate::ops::read::sha256_hex(content.as_bytes());
     if lines.is_none() {
-        let total_lines = crate::ops::file::text_lines(content).count();
+        let total_lines = crate::ops::file::text_lines(&content).count();
         let start_line = if total_lines == 0 { 0 } else { 1 };
         tx.tx_reads.push(TxReadResult {
             path: path.to_string(),
@@ -641,7 +709,7 @@ pub(crate) fn execute_read_op(
     let selected = {
         let spec = lines.as_ref().expect("checked is_none above");
         let range = crate::ops::read::parse_line_range(spec)?;
-        crate::ops::read::select_lines(content, range)
+        crate::ops::read::select_lines(&content, range)
     };
     if selected.start_line == 0 {
         let n = selected.total_lines;
@@ -887,8 +955,9 @@ fn existing_non_file_error(abs: &Path, rel: &str) -> Option<anyhow::Error> {
 }
 
 fn staged_original_bytes(tx: &TxState<'_>, abs: &Path) -> Option<Vec<u8>> {
-    let (original, _) = tx.pending.get(abs)?;
-    if tx.existed_before.contains(abs) {
+    let key = same_file_pending_key(tx.pending, abs);
+    let (original, _) = tx.pending.get(&key)?;
+    if tx.existed_before.contains(&key) || tx.existed_before.contains(abs) {
         Some(original.as_bytes().to_vec())
     } else {
         None
@@ -898,6 +967,40 @@ fn staged_original_bytes(tx: &TxState<'_>, abs: &Path) -> Option<Vec<u8>> {
 fn read_text_bytes(abs: &Path, rel: &str) -> anyhow::Result<Option<Vec<u8>>> {
     match crate::files::load_text_strict(abs, rel) {
         Ok(text) => Ok(Some(text.into_bytes())),
+        Err(err) if crate::exit::is_io_not_found(&err) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// On-disk bytes for `expected_sha256`.
+///
+/// Text uses [`crate::ops::read::delete_rename_hash_bytes`]. Binary and
+/// invalid UTF-8 are the raw file. Entry mode uses link text for a symlink.
+fn on_disk_hash_bytes(abs: &Path, rel: &str, entry: bool) -> anyhow::Result<Option<Vec<u8>>> {
+    if entry {
+        match entry_hash_source(abs)? {
+            EntryHash::Link(bytes) => return Ok(Some(bytes)),
+            EntryHash::Missing => {
+                if let Some(err) = existing_non_file_error(abs, rel) {
+                    return Err(err);
+                }
+                return Ok(None);
+            }
+            EntryHash::FileText => {}
+        }
+    }
+    match crate::ops::read::delete_rename_hash_bytes(abs) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if crate::exit::is_binary(&err) || crate::exit::is_invalid_encoding(&err) => {
+            match std::fs::read(abs) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(err) => Err(crate::exit::InvalidInputError {
+                    msg: format!("failed to read {rel}: {err}"),
+                }
+                .into()),
+            }
+        }
         Err(err) if crate::exit::is_io_not_found(&err) => Ok(None),
         Err(err) => Err(err),
     }
@@ -933,7 +1036,15 @@ pub(crate) fn enforce_expected_sha256(
         .into());
     }
     let abs = resolve_io_entry(&tx.cwd.join(rel), rel)?;
-    let got = if entry {
+    let pending_key = same_file_pending_key(tx.pending, &abs);
+    // Binary, invalid UTF-8, and special nodes keep an empty pending
+    // snapshot. Hash the on-disk bytes, not that snapshot (#2813).
+    // A real empty text file is not soft_non_text and still hashes "".
+    // The flag is stored on the pending key, which may differ from `abs`.
+    let soft = tx.soft_non_text.contains(&pending_key);
+    let got = if soft {
+        on_disk_hash_bytes(&abs, rel, entry)?
+    } else if entry {
         match entry_hash_source(&abs)? {
             EntryHash::Link(bytes) => Some(bytes),
             EntryHash::Missing => {
@@ -943,21 +1054,18 @@ pub(crate) fn enforce_expected_sha256(
                 staged_original_bytes(tx, &abs)
             }
             EntryHash::FileText => {
-                if tx.pending.contains_key(&abs) {
+                if tx.pending.contains_key(&pending_key) {
                     staged_original_bytes(tx, &abs)
                 } else {
                     // Same bytes as `sha256_hex_for_delete_rename` (#2792).
+                    // Binary and invalid UTF-8 fall back to the raw file.
                     // A race to missing stays the stale "file is missing" report.
                     // A directory is `EntryHash::Missing`, not this arm.
-                    match crate::ops::read::delete_rename_hash_bytes(&abs) {
-                        Ok(bytes) => Some(bytes),
-                        Err(err) if crate::exit::is_io_not_found(&err) => None,
-                        Err(err) => return Err(err),
-                    }
+                    on_disk_hash_bytes(&abs, rel, true)?
                 }
             }
         }
-    } else if tx.pending.contains_key(&abs) {
+    } else if tx.pending.contains_key(&pending_key) {
         staged_original_bytes(tx, &abs)
     } else if abs.is_file() {
         read_text_bytes(&abs, rel)?

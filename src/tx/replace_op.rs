@@ -3,7 +3,9 @@
 //! size-waiver: accepted single-domain bulk (policy #1408). Path + glob replace
 //! with fuzzy/context fallback co-located; do not split for LOC alone.
 
-use super::execute::{TxState, enforce_expected_sha256, read_file_content};
+use super::execute::{
+    TxState, enforce_expected_sha256, pending_has, read_file_content, same_file_pending_key,
+};
 use crate::api::MatchMode;
 use crate::ops::replace::{
     InsertSide, ReplacementTextParams, build_replacement_text, compile_replace_regex,
@@ -34,7 +36,7 @@ fn record_replace_match(
 /// `refused[]` with reason `no_matches` when other ops still succeed.
 /// Stage on-disk original then write. Glob scan must not pending-insert misses.
 fn write_glob_hit(tx: &mut TxState<'_>, path: &Path, original: &str, new_content: String) {
-    if !tx.pending.contains_key(path) {
+    if !pending_has(tx.pending, path) {
         tx.existed_before.insert(path.to_path_buf());
         tx.pending.insert(
             path.to_path_buf(),
@@ -634,12 +636,13 @@ pub(crate) fn execute_replace_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow
         }
 
         for file_path in candidate_paths {
-            if tx.soft_non_text.contains(&file_path) {
+            let pending_key = same_file_pending_key(tx.pending, &file_path);
+            if tx.soft_non_text.contains(&pending_key) {
                 continue;
             }
             // Scan from pending when a prior write staged the path; otherwise
             // read a local buffer. Do not pending-insert read-only misses.
-            let content = if let Some((_, staged)) = tx.pending.get(&file_path) {
+            let content = if let Some((_, staged)) = tx.pending.get(&pending_key) {
                 staged.clone()
             } else {
                 match crate::files::try_read_text_file(&file_path) {

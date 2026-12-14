@@ -1041,10 +1041,17 @@ pub fn restore_path_from_session_with_guard(
 ///
 /// A write through a symlink stores the regular target. Restore of the link
 /// path has to try that target or it returns false and leaves the edit.
+/// A spelling that contains `..` keeps only the resolved file. The unresolved
+/// path is not a hit: on Windows canonicalize collapses it onto a different
+/// file before the symlink is followed (#2812).
 fn push_spelling(out: &mut Vec<String>, spelling: String) {
     if !out.iter().any(|existing| existing == &spelling) {
         out.push(spelling);
     }
+}
+
+fn same_manifest_path(spelling: &str, entry_path: &str) -> bool {
+    spelling.replace('\\', "/") == entry_path.replace('\\', "/")
 }
 
 fn spelling_has_parent_dir(path: &Path) -> bool {
@@ -1053,6 +1060,15 @@ fn spelling_has_parent_dir(path: &Path) -> bool {
 }
 
 fn path_spellings(path: &Path, project_root: &Path) -> Vec<String> {
+    let joined = if path.is_relative() {
+        project_root.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    // `..` is resolved from the project join, not from the process cwd.
+    if spelling_has_parent_dir(path) || spelling_has_parent_dir(&joined) {
+        return resolved_dotdot_spellings(&joined, project_root);
+    }
     let mut out = vec![
         sanitize_rel_path(path, project_root)
             .to_string_lossy()
@@ -1067,42 +1083,39 @@ fn path_spellings(path: &Path, project_root: &Path) -> Vec<String> {
                 .into_owned(),
         );
     }
-    let joined = if path.is_relative() {
-        let joined = project_root.join(path);
+    if path.is_relative() {
         push_spelling(&mut out, joined.to_string_lossy().into_owned());
-        joined
-    } else {
-        path.to_path_buf()
-    };
-    // No `..`: keep the spellings above, including a final symlink target.
-    if !spelling_has_parent_dir(&joined) {
-        return out;
     }
-    let openable = crate::containment::prefer_openable_path(&joined);
-    // Same resolve as the write: follow a directory symlink, then apply `..`.
+    out
+}
+
+fn resolved_dotdot_spellings(joined: &Path, project_root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let openable = crate::containment::prefer_openable_path(joined);
     let Ok(resolved) = crate::containment::path_for_io(&openable) else {
         return out;
     };
     let content_path = regular_target_of_symlink(&resolved).unwrap_or(resolved);
-    let sanitized = sanitize_rel_path(&content_path, project_root);
-    if !spelling_has_parent_dir(&sanitized) {
-        push_spelling(&mut out, sanitized.to_string_lossy().into_owned());
-    }
-    // Delete rows keep the final name. Add that key when it differs.
+    push_resolved_spelling(&mut out, &content_path, project_root);
     if let Ok(entry) = crate::containment::path_for_io_entry(&openable) {
-        let entry_rel = sanitize_rel_path(&entry, project_root);
-        if !spelling_has_parent_dir(&entry_rel) {
-            push_spelling(&mut out, entry_rel.to_string_lossy().into_owned());
-        }
+        push_resolved_spelling(&mut out, &entry, project_root);
     }
     out
+}
+
+fn push_resolved_spelling(out: &mut Vec<String>, path: &Path, project_root: &Path) {
+    let sanitized = sanitize_rel_path(path, project_root);
+    if spelling_has_parent_dir(&sanitized) {
+        return;
+    }
+    push_spelling(out, sanitized.to_string_lossy().replace('\\', "/"));
 }
 
 fn manifest_has_path(entries: &[ManifestEntry], path: &Path, project_root: &Path) -> bool {
     let spells = path_spellings(path, project_root);
     entries
         .iter()
-        .any(|entry| spells.iter().any(|s| s == &entry.path))
+        .any(|entry| spells.iter().any(|s| same_manifest_path(s, &entry.path)))
 }
 
 pub(crate) fn find_manifest_entry<'a>(
@@ -1113,7 +1126,7 @@ pub(crate) fn find_manifest_entry<'a>(
     let spells = path_spellings(path, project_root);
     entries
         .iter()
-        .find(|entry| spells.iter().any(|s| s == &entry.path))
+        .find(|entry| spells.iter().any(|s| same_manifest_path(s, &entry.path)))
 }
 
 /// Undo a directory rename recorded as Created + `renamed_from`.
@@ -1989,6 +2002,120 @@ mod tests {
             "undo must not replace the link entry"
         );
         let _ = ts;
+    }
+
+    fn try_symlink_dir(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(target, link).is_ok()
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, link);
+            false
+        }
+    }
+
+    #[test]
+    fn path_spellings_windows_dotdot_does_not_match_lexical_file() {
+        let dir = TempDir::new().unwrap();
+        let proj = dir.path().join("proj");
+        let nested = proj.join("dir").join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let lexical = proj.join("file.txt");
+        let resolved = proj.join("dir").join("file.txt");
+        std::fs::write(&lexical, "lexical").unwrap();
+        std::fs::write(&resolved, "resolved").unwrap();
+        let sub = proj.join("sub");
+        if !try_symlink_dir(&nested, &sub) {
+            return;
+        }
+        let abs = proj.join("sub").join("..").join("file.txt");
+        let entries = vec![
+            ManifestEntry {
+                path: "file.txt".into(),
+                action: FileAction::Modified,
+                renamed_from: None,
+            },
+            ManifestEntry {
+                path: "dir/file.txt".into(),
+                action: FileAction::Modified,
+                renamed_from: None,
+            },
+        ];
+        let abs_spells = path_spellings(&abs, &proj);
+        let rel_spells = path_spellings(Path::new("sub/../file.txt"), &proj);
+        let hit = find_manifest_entry(&entries, &abs, &proj);
+        let hit_path = hit.map(|entry| entry.path.replace('\\', "/"));
+        assert_eq!(
+            hit_path.as_deref(),
+            Some("dir/file.txt"),
+            "abs {abs_spells:?} rel {rel_spells:?}"
+        );
+        assert!(
+            rel_spells.iter().all(|spelling| !spelling.contains("..")),
+            "relative dotdot spellings must be the resolved file, got {rel_spells:?}"
+        );
+        assert!(
+            !rel_spells
+                .iter()
+                .any(|spelling| spelling.replace('\\', "/") == "file.txt"),
+            "relative dotdot spellings must not include file.txt: {rel_spells:?}"
+        );
+    }
+
+    #[test]
+    fn restore_latest_dotdot_skips_newer_lexical_session() {
+        let dir = TempDir::new().unwrap();
+        let proj = dir.path().join("proj");
+        let nested = proj.join("dir").join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let lexical = proj.join("file.txt");
+        let resolved = proj.join("dir").join("file.txt");
+        std::fs::write(&lexical, "lexical").unwrap();
+        std::fs::write(&resolved, "resolved").unwrap();
+        let sub = proj.join("sub");
+        if !try_symlink_dir(&nested, &sub) {
+            return;
+        }
+        // Newer session's only row is the unresolved `..` spelling. Older
+        // session has the resolved file. Undo must not restore the lexical row.
+        write_dotdot_session(&proj, "2000_1_1", "sub/../file.txt", "lexical-backup");
+        write_dotdot_session(&proj, "1000_1_0", "dir/file.txt", "resolved");
+        std::fs::write(&lexical, "lexical-dirty").unwrap();
+        std::fs::write(&resolved, "dirty").unwrap();
+        let abs = proj.join("sub").join("..").join("file.txt");
+        let ok = restore_path_from_latest_backup(&proj, &abs).unwrap();
+        assert!(ok, "older dir/file.txt session must match");
+        assert_eq!(std::fs::read_to_string(&resolved).unwrap(), "resolved");
+        assert_eq!(std::fs::read_to_string(&lexical).unwrap(), "lexical-dirty");
+    }
+
+    fn write_dotdot_session(proj: &Path, ts: &str, entry_path: &str, bytes: &str) {
+        let session_dir = proj.join(BACKUP_DIR).join(ts);
+        let blob = session_dir.join(entry_path);
+        if let Some(parent) = blob.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&blob, bytes).unwrap();
+        let manifest = Manifest {
+            timestamp: ts.to_string(),
+            entries: vec![ManifestEntry {
+                path: entry_path.to_string(),
+                action: FileAction::Modified,
+                renamed_from: None,
+            }],
+            created_dirs: Vec::new(),
+        };
+        std::fs::write(
+            session_dir.join("manifest.json"),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
     }
 
     fn try_symlink_file(target: &Path, link: &Path) -> bool {

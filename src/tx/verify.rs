@@ -272,7 +272,8 @@ pub(crate) fn snapshot_symbols_from_pending(
         }
 
         // Use pending content (post-edit) if available, otherwise SoftSkip disk.
-        let source = if let Some((_, current)) = pending.get(path) {
+        let pending_key = super::execute::same_file_pending_key(pending, path);
+        let source = if let Some((_, current)) = pending.get(&pending_key) {
             current.clone()
         } else if let Some(s) = crate::files::read_text_file(path) {
             s
