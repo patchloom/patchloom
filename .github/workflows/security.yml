@@ -43,10 +43,26 @@ jobs:
   trivy:
     name: Trivy
     needs: [changes]
-    if: always() && (needs.changes.result == 'skipped' || needs.changes.outputs.code == 'true')
+    if: >-
+      always() &&
+      (
+        needs.changes.result == 'skipped' ||
+        needs.changes.outputs.code == 'true' ||
+        needs.changes.result == 'failure' ||
+        needs.changes.result == 'cancelled' ||
+        needs.changes.result == 'abandoned'
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - name: Fail when the paths filter did not succeed
+        if: >-
+          needs.changes.result == 'failure' ||
+          needs.changes.result == 'cancelled' ||
+          needs.changes.result == 'abandoned'
+        run: |
+          echo "paths filter did not succeed: ${{ needs.changes.result }}"
+          exit 1
       - name: Harden Runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
@@ -111,7 +127,13 @@ jobs:
     needs: [changes]
     if: >-
       always() &&
-      (needs.changes.result == 'skipped' || needs.changes.outputs.code == 'true') &&
+      (
+        needs.changes.result == 'skipped' ||
+        needs.changes.outputs.code == 'true' ||
+        needs.changes.result == 'failure' ||
+        needs.changes.result == 'cancelled' ||
+        needs.changes.result == 'abandoned'
+      ) &&
       !github.event.repository.private
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -129,6 +151,14 @@ jobs:
           - language: python
             build-mode: none
     steps:
+      - name: Fail when the paths filter did not succeed
+        if: >-
+          needs.changes.result == 'failure' ||
+          needs.changes.result == 'cancelled' ||
+          needs.changes.result == 'abandoned'
+        run: |
+          echo "paths filter did not succeed: ${{ needs.changes.result }}"
+          exit 1
       - name: Harden Runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
@@ -153,12 +183,26 @@ jobs:
     # Dependency review requires GitHub Advanced Security for private repos.
     if: >-
       always() &&
-      (needs.changes.result == 'skipped' || needs.changes.outputs.code == 'true') &&
+      (
+        needs.changes.result == 'skipped' ||
+        needs.changes.outputs.code == 'true' ||
+        needs.changes.result == 'failure' ||
+        needs.changes.result == 'cancelled' ||
+        needs.changes.result == 'abandoned'
+      ) &&
       github.event_name == 'pull_request' &&
       !github.event.repository.private
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Fail when the paths filter did not succeed
+        if: >-
+          needs.changes.result == 'failure' ||
+          needs.changes.result == 'cancelled' ||
+          needs.changes.result == 'abandoned'
+        run: |
+          echo "paths filter did not succeed: ${{ needs.changes.result }}"
+          exit 1
       - name: Harden Runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
@@ -172,7 +216,8 @@ jobs:
   codeql-gate:
     # Lightweight gate satisfying the "CodeQL (actions)" and "CodeQL (python)"
     # required checks. Passes when the real scan succeeds OR was skipped
-    # (docs-only PR or private repo). An abandoned scan fails the required check.
+    # (docs-only PR or private repo). A failed, cancelled, or abandoned paths
+    # filter is not the docs-only skip. An abandoned scan fails the required check.
     name: "CodeQL (${{ matrix.language }})"
     needs: [codeql-run]
     if: always()

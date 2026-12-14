@@ -150,6 +150,58 @@ fn read_and_probe_already_loaded_skips() {
     assert!(read_and_probe(&mut pending, &mut existed, &path).unwrap());
 }
 
+/// A soft binary snapshot under one spelling is not text for the other.
+#[test]
+fn read_and_probe_alias_of_soft_binary_is_not_text() {
+    let real = TempDir::new().unwrap();
+    let proj = real.path().join("proj");
+    let nested = proj.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    let disk = proj.join("inside.bin");
+    std::fs::write(&disk, b"\x00\x01\x02").unwrap();
+    if !try_symlink_dir(&nested, &proj.join("sub")) {
+        return;
+    }
+    let link_dir = TempDir::new().unwrap();
+    let cwd = link_dir.path().join("cwd");
+    if !try_symlink_dir(&proj, &cwd) {
+        return;
+    }
+    let via_dotdot =
+        crate::containment::path_for_io_entry(&cwd.join("sub").join("..").join("inside.bin"))
+            .unwrap();
+    let plain = cwd.join("inside.bin");
+    assert_ne!(via_dotdot, plain);
+    assert_eq!(
+        crate::containment::safe_canonicalize(&via_dotdot).unwrap(),
+        crate::containment::safe_canonicalize(&plain).unwrap()
+    );
+
+    let mut pending = HashMap::new();
+    let mut existed = HashSet::new();
+    let mut soft = HashSet::new();
+    let loaded =
+        read_file_content_for_path_op(&mut pending, &mut existed, &mut soft, &via_dotdot).unwrap();
+    assert!(
+        loaded.is_empty(),
+        "binary soft-load stores an empty snapshot"
+    );
+    assert!(soft.contains(&via_dotdot));
+    assert_eq!(pending.len(), 1);
+
+    let probed = read_and_probe(&mut pending, &mut existed, &plain).unwrap();
+    assert!(
+        !probed,
+        "the other spelling of a soft binary must not count as text"
+    );
+    assert_eq!(
+        pending.get(&via_dotdot).map(|(_, cur)| cur.as_str()),
+        Some(""),
+        "probe must not replace the pending body"
+    );
+    assert!(!pending.contains_key(&plain));
+}
+
 // ---- update_file_content ----
 
 #[test]
@@ -272,6 +324,11 @@ fn resolve_not_found_matches_file_delete_kind() {
             "if_exists": false
         }),
         serde_json::json!({"op": "file.delete", "path": op_path, "if_exists": false}),
+        serde_json::json!({"op": "notebook.edit", "path": op_path, "cell_id": "c1", "source": "x\n"}),
+        serde_json::json!({"op": "file.append", "path": op_path, "content": "x\n"}),
+        serde_json::json!({"op": "file.prepend", "path": op_path, "content": "x\n"}),
+        serde_json::json!({"op": "file.create", "path": op_path, "content": "x\n"}),
+        serde_json::json!({"op": "file.rename", "from": op_path, "to": "other.txt", "force": false}),
     ];
     let mut kinds = Vec::new();
     for op in &rows {
@@ -280,7 +337,10 @@ fn resolve_not_found_matches_file_delete_kind() {
         let msg = report.error.clone().unwrap_or_default();
         assert!(!report.ok, "{op} {report:?}");
         assert!(!report.applied, "{op} {report:?}");
-        if op["op"] != "file.delete" {
+        if matches!(
+            op["op"].as_str(),
+            Some("read" | "replace" | "search" | "tidy.fix" | "md.replace_section" | "doc.set")
+        ) {
             assert!(
                 msg.contains("failed to resolve path"),
                 "{op} message: {msg}"
@@ -289,11 +349,201 @@ fn resolve_not_found_matches_file_delete_kind() {
         }
         kinds.push(report.error_kind);
     }
-    let file_delete_kind = kinds.last().cloned().expect("file.delete row");
-    assert_eq!(file_delete_kind.as_deref(), Some("not_found"));
+    let file_delete_kind = kinds
+        .iter()
+        .zip(rows.iter())
+        .find(|(_, op)| op["op"] == "file.delete")
+        .and_then(|(kind, _)| kind.clone())
+        .expect("file.delete row");
+    assert_eq!(file_delete_kind, "not_found");
     for (op, kind) in rows.iter().zip(kinds.iter()) {
-        assert_eq!(kind, &file_delete_kind, "{op}");
+        assert_eq!(kind.as_deref(), Some(file_delete_kind.as_str()), "{op}");
     }
+}
+
+fn dotdot_resolved_leaf(file_name: &str) -> Option<(TempDir, PathBuf, String, PathBuf, PathBuf)> {
+    use std::path::Component;
+    let sandbox = TempDir::new().unwrap();
+    let mut proj = sandbox.path().to_path_buf();
+    for name in ["d1", "d2", "d3", "d4", "d5", "d6"] {
+        proj.push(name);
+    }
+    proj.push("proj");
+    let nested = proj.join("a").join("b").join("c").join("d").join("e");
+    std::fs::create_dir_all(&nested).unwrap();
+    let link = proj.join("sub");
+    if !try_symlink_dir(&nested, &link) {
+        return None;
+    }
+    let mut rel = PathBuf::from("sub");
+    for _ in 0..5 {
+        rel.push("..");
+    }
+    rel.push(file_name);
+    let rel = rel.to_string_lossy().replace('\\', "/");
+    let lexical = {
+        let mut out = PathBuf::new();
+        for component in proj.join(&rel).components() {
+            match component {
+                Component::ParentDir => {
+                    out.pop();
+                }
+                Component::CurDir => {}
+                other => out.push(other),
+            }
+        }
+        out
+    };
+    assert!(lexical.starts_with(sandbox.path()) && !lexical.starts_with(&proj));
+    assert!(!lexical.exists(), "lexical collapse must be absent");
+    let resolved = crate::containment::path_for_io_entry(&proj.join(&rel)).unwrap();
+    Some((sandbox, proj, rel, resolved, lexical))
+}
+
+fn assert_staged_resolved(
+    pending_key: &std::path::Path,
+    resolved: &std::path::Path,
+    lexical: &std::path::Path,
+) {
+    assert_eq!(
+        pending_key, resolved,
+        "pending key must be the resolved file, not the dotdot spelling"
+    );
+    assert!(
+        !lexical.exists(),
+        "must not create the lexical collapse {}",
+        lexical.display()
+    );
+}
+
+#[test]
+fn notebook_dotdot_stages_resolved_path() {
+    let Some((_sandbox, proj, rel, resolved, lexical)) = dotdot_resolved_leaf("inside.ipynb")
+    else {
+        return;
+    };
+    let notebook = r#"{
+ "cells": [{"cell_type": "code", "execution_count": null, "id": "c1", "metadata": {}, "outputs": [], "source": ["old\n"]}],
+ "metadata": {},
+ "nbformat": 4,
+ "nbformat_minor": 5
+}"#;
+    std::fs::write(&resolved, notebook).unwrap();
+    let mut f = TxStateFixture::new();
+    {
+        let mut tx = f.state(&proj);
+        execute_operation(
+            &Operation::NotebookEdit {
+                path: rel,
+                cell_id: "c1".into(),
+                source: "new\n".into(),
+            },
+            &mut tx,
+        )
+        .expect("notebook.edit must open the resolved file");
+    }
+    assert_eq!(f.pending.len(), 1, "{:?}", f.pending.keys());
+    let (key, (_, body)) = f.pending.iter().next().unwrap();
+    assert_staged_resolved(key, &resolved, &lexical);
+    assert!(body.contains("new"), "{body}");
+}
+
+#[test]
+fn append_dotdot_stages_resolved_path() {
+    let Some((_sandbox, proj, rel, resolved, lexical)) = dotdot_resolved_leaf("inside.txt") else {
+        return;
+    };
+    std::fs::write(&resolved, "one").unwrap();
+    let mut f = TxStateFixture::new();
+    {
+        let mut tx = f.state(&proj);
+        execute_operation(
+            &Operation::FileAppend {
+                path: rel,
+                content: "-two".into(),
+            },
+            &mut tx,
+        )
+        .expect("append must open the resolved file");
+    }
+    let (key, (_, body)) = f.pending.iter().next().unwrap();
+    assert_staged_resolved(key, &resolved, &lexical);
+    assert_eq!(body, "one\n-two");
+}
+
+#[test]
+fn prepend_dotdot_stages_resolved_path() {
+    let Some((_sandbox, proj, rel, resolved, lexical)) = dotdot_resolved_leaf("inside.txt") else {
+        return;
+    };
+    std::fs::write(&resolved, "one").unwrap();
+    let mut f = TxStateFixture::new();
+    {
+        let mut tx = f.state(&proj);
+        execute_operation(
+            &Operation::FilePrepend {
+                path: rel,
+                content: "zero-".into(),
+            },
+            &mut tx,
+        )
+        .expect("prepend must open the resolved file");
+    }
+    let (key, (_, body)) = f.pending.iter().next().unwrap();
+    assert_staged_resolved(key, &resolved, &lexical);
+    assert_eq!(body, "zero-\none");
+}
+
+#[test]
+fn create_dotdot_stages_resolved_path() {
+    let Some((_sandbox, proj, rel, resolved, lexical)) = dotdot_resolved_leaf("inside.txt") else {
+        return;
+    };
+    let mut f = TxStateFixture::new();
+    {
+        let mut tx = f.state(&proj);
+        execute_operation(
+            &Operation::FileCreate {
+                path: rel,
+                content: "created".into(),
+                force: None,
+            },
+            &mut tx,
+        )
+        .expect("create must stage the resolved file");
+    }
+    assert!(
+        !lexical.exists(),
+        "create must not use the lexical collapse"
+    );
+    let (key, (_, body)) = f.pending.iter().next().expect("staged create");
+    assert_staged_resolved(key, &resolved, &lexical);
+    assert_eq!(body, "created");
+}
+
+#[test]
+fn rename_dotdot_stages_resolved_path() {
+    let Some((_sandbox, proj, rel, resolved, lexical)) = dotdot_resolved_leaf("inside.txt") else {
+        return;
+    };
+    std::fs::write(&resolved, "payload").unwrap();
+    let mut f = TxStateFixture::new();
+    {
+        let mut tx = f.state(&proj);
+        execute_operation(
+            &Operation::FileRename {
+                from: rel,
+                to: "moved.txt".into(),
+                force: false,
+            },
+            &mut tx,
+        )
+        .expect("rename must open the resolved file");
+    }
+    assert_eq!(f.renames.len(), 1, "{:?}", f.renames);
+    assert_eq!(f.renames[0].0, resolved);
+    assert!(!lexical.exists());
+    assert_eq!(f.renames[0].1, proj.join("moved.txt"));
 }
 
 #[test]
@@ -1873,6 +2123,177 @@ fn try_symlink_dir(target: &std::path::Path, link: &std::path::Path) -> bool {
     }
 }
 
+fn literal_replace(path: &str, old: &str, new_text: &str) -> Operation {
+    Operation::Replace {
+        path: Some(path.into()),
+        glob: None,
+        regex: false,
+        old: old.into(),
+        new_text: Some(new_text.into()),
+        nth: None,
+        insert_before: None,
+        insert_after: None,
+        case_insensitive: false,
+        multiline: false,
+        whole_line: false,
+        word_boundary: false,
+        range: None,
+        before_context: None,
+        after_context: None,
+        if_exists: false,
+        unique: false,
+        require_change: false,
+        command_position: false,
+        fuzzy: false,
+        min_fuzzy_score: None,
+        allow_absent_old: false,
+    }
+}
+
+#[test]
+fn dotdot_then_plain_name_share_one_pending_buffer() {
+    let real = TempDir::new().unwrap();
+    let proj = real.path().join("proj");
+    let nested = proj.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(proj.join("inside.txt"), "one").unwrap();
+    let sub = proj.join("sub");
+    if !try_symlink_dir(&nested, &sub) {
+        return;
+    }
+    let link_dir = TempDir::new().unwrap();
+    let cwd = link_dir.path().join("cwd");
+    if !try_symlink_dir(&proj, &cwd) {
+        return;
+    }
+
+    let mut dotdot_then_plain = TxStateFixture::new();
+    {
+        let mut tx = dotdot_then_plain.state(&cwd);
+        execute_replace_op(&literal_replace("sub/../inside.txt", "one", "two"), &mut tx)
+            .expect("dotdot replace");
+        execute_replace_op(&literal_replace("inside.txt", "two", "three"), &mut tx)
+            .expect("plain replace after dotdot");
+    }
+    assert_eq!(
+        dotdot_then_plain.pending.len(),
+        1,
+        "dotdot and plain name must share one pending entry: {:?}",
+        dotdot_then_plain.pending
+    );
+    let body = dotdot_then_plain
+        .pending
+        .values()
+        .next()
+        .map(|(_, current)| current.as_str());
+    assert_eq!(body, Some("three"), "{:?}", dotdot_then_plain.pending);
+
+    let mut plain = TxStateFixture::new();
+    {
+        let mut tx = plain.state(&cwd);
+        execute_replace_op(&literal_replace("inside.txt", "one", "two"), &mut tx)
+            .expect("first plain replace");
+        execute_replace_op(&literal_replace("inside.txt", "two", "three"), &mut tx)
+            .expect("second plain replace");
+    }
+    assert_eq!(plain.pending.len(), 1, "{:?}", plain.pending);
+    let (key, (_, body)) = plain.pending.iter().next().unwrap();
+    assert_eq!(
+        key,
+        &cwd.join("inside.txt"),
+        "plain edits must keep the cwd.join key, not a canonical path"
+    );
+    assert_eq!(body, "three");
+}
+
+#[test]
+fn read_after_dotdot_replace_uses_pending_body() {
+    let real = TempDir::new().unwrap();
+    let proj = real.path().join("proj");
+    let nested = proj.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(proj.join("inside.txt"), "one").unwrap();
+    if !try_symlink_dir(&nested, &proj.join("sub")) {
+        return;
+    }
+    let link_dir = TempDir::new().unwrap();
+    let cwd = link_dir.path().join("cwd");
+    if !try_symlink_dir(&proj, &cwd) {
+        return;
+    }
+    let mut f = TxStateFixture::new();
+    let content = {
+        let mut tx = f.state(&cwd);
+        execute_replace_op(&literal_replace("sub/../inside.txt", "one", "two"), &mut tx)
+            .expect("dotdot replace");
+        execute_read_op("inside.txt", &None, &mut tx).expect("plain read must not panic");
+        tx.tx_reads
+            .last()
+            .map(|row| row.content.clone())
+            .unwrap_or_default()
+    };
+    assert_eq!(content, "two", "plain read must see the dotdot edit");
+    let _ = f;
+}
+
+#[test]
+fn soft_flag_follows_aliased_pending_key() {
+    let real = TempDir::new().unwrap();
+    let proj = real.path().join("proj");
+    let nested = proj.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    let disk = proj.join("inside.txt");
+    std::fs::write(&disk, "DISK").unwrap();
+    if !try_symlink_dir(&nested, &proj.join("sub")) {
+        return;
+    }
+    let link_dir = TempDir::new().unwrap();
+    let cwd = link_dir.path().join("cwd");
+    if !try_symlink_dir(&proj, &cwd) {
+        return;
+    }
+    let canonical =
+        crate::containment::path_for_io_entry(&cwd.join("sub").join("..").join("inside.txt"))
+            .unwrap();
+    let plain = cwd.join("inside.txt");
+    assert_ne!(canonical, plain);
+    let mut f = TxStateFixture::new();
+    f.pending
+        .insert(canonical.clone(), (String::new(), String::new()));
+    f.existed_before.insert(canonical.clone());
+    f.soft_non_text.insert(canonical.clone());
+    f.policy_finalized.insert(canonical.clone());
+    let map = std::collections::BTreeMap::from([(
+        "inside.txt".to_string(),
+        crate::ops::read::sha256_hex(b""),
+    )]);
+    {
+        let mut tx = f.state(&cwd);
+        tx.expected_sha256 = Some(&map);
+        tx.write_file(&plain, "hello".into());
+        enforce_expected_sha256("inside.txt", &tx, false)
+            .expect("text pending body must not be hashed from disk");
+    }
+    assert!(
+        !f.soft_non_text.contains(&canonical),
+        "soft flag must clear on the pending key, not the unused spelling: {:?}",
+        f.soft_non_text
+    );
+    assert!(
+        !f.soft_non_text.contains(&plain),
+        "soft flag must not stick to the unused spelling"
+    );
+    assert!(
+        !f.policy_finalized.contains(&canonical) && !f.policy_finalized.contains(&plain),
+        "policy flag must clear on the pending key: {:?}",
+        f.policy_finalized
+    );
+    assert_eq!(
+        f.pending.get(&canonical).map(|(_, cur)| cur.as_str()),
+        Some("hello")
+    );
+}
+
 fn try_symlink_file(target: &std::path::Path, link: &std::path::Path) -> bool {
     #[cfg(unix)]
     {
@@ -2156,6 +2577,49 @@ fn file_create_symlink_exists_does_not_suggest_force() {
 }
 
 #[test]
+fn expected_sha256_second_delete_of_binary_keeps_disk_hash() {
+    let dir = TempDir::new().unwrap();
+    let bytes = b"a\0b";
+    std::fs::write(dir.path().join("a.bin"), bytes).unwrap();
+    let hash = crate::ops::read::sha256_hex(bytes);
+    let plan: crate::plan::Plan = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "expected_sha256": {"a.bin": hash},
+        "operations": [
+            {"op": "file.delete", "path": "a.bin"},
+            {"op": "file.delete", "path": "a.bin", "if_exists": true}
+        ]
+    }))
+    .unwrap();
+    let report = crate::tx::execute_plan_direct(plan, dir.path(), None).unwrap();
+    assert_ne!(
+        report.error_kind.as_deref(),
+        Some("stale"),
+        "second delete must hash on-disk bytes, not the empty snapshot: {report:?}"
+    );
+    assert!(report.ok && report.applied, "{report:?}");
+    assert!(!dir.path().join("a.bin").exists());
+
+    std::fs::write(dir.path().join("empty.txt"), "").unwrap();
+    let empty_hash = crate::ops::read::sha256_hex(b"");
+    let plan: crate::plan::Plan = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "expected_sha256": {"empty.txt": empty_hash},
+        "operations": [
+            {"op": "file.delete", "path": "empty.txt"},
+            {"op": "file.delete", "path": "empty.txt", "if_exists": true}
+        ]
+    }))
+    .unwrap();
+    let report = crate::tx::execute_plan_direct(plan, dir.path(), None).unwrap();
+    assert!(
+        report.ok && report.applied,
+        "empty text still hashes \"\": {report:?}"
+    );
+    assert!(!dir.path().join("empty.txt").exists());
+}
+
+#[test]
 fn expected_sha256_delete_regular_file_uses_file_bytes() {
     let dir = TempDir::new().unwrap();
     let body = "hello\n";
@@ -2213,6 +2677,35 @@ fn expected_sha256_glob_mismatch_is_stale_and_does_not_write() {
         std::fs::read_to_string(dir.path().join("b.txt")).unwrap(),
         "hello\n"
     );
+}
+
+#[test]
+fn expected_sha256_tidy_dir_outside_cwd_prefix_is_stale() {
+    let real = TempDir::new().unwrap();
+    let proj = real.path().join("proj");
+    let sub = proj.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let file = sub.join("a.txt");
+    std::fs::write(&file, "hello \n").unwrap();
+    let link_dir = TempDir::new().unwrap();
+    let cwd = link_dir.path().join("cwd");
+    if !try_symlink_dir(&proj, &cwd) {
+        return;
+    }
+    // `sub/../sub` resolves to the canonical directory. The walked child is
+    // not a prefix of the symlink cwd, so strip_prefix(cwd) fails.
+    let plan: crate::plan::Plan = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "expected_sha256": {
+            "sub/a.txt": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "operations": [{"op": "tidy.fix", "path": "sub/../sub"}]
+    }))
+    .unwrap();
+    let report = crate::tx::execute_plan_direct(plan, &cwd, None).unwrap();
+    assert_eq!(report.error_kind.as_deref(), Some("stale"), "{report:?}");
+    assert!(!report.applied, "{report:?}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "hello \n");
 }
 
 #[test]

@@ -36,8 +36,30 @@ pub(super) fn setup_single_file(
 /// True when the user named this file (not a parent directory that happens
 /// to contain one source file). Same predicate as
 /// [`reject_sole_explicit_non_text`] (#2431).
+///
+/// A spelling with `..` is not a suffix of the resolved path. It is still
+/// sole when that one collected path is the named file (#2815).
 pub(crate) fn is_sole_explicit_file(paths: &[PathBuf], path_arg: &str) -> bool {
-    paths.len() == 1 && paths[0].ends_with(Path::new(path_arg))
+    if paths.len() != 1 {
+        return false;
+    }
+    let sole = &paths[0];
+    if sole.ends_with(Path::new(path_arg)) {
+        return true;
+    }
+    if !path_arg_has_parent(path_arg) {
+        return false;
+    }
+    match (Path::new(path_arg).file_name(), sole.file_name()) {
+        (Some(arg_name), Some(sole_name)) => sole.is_file() && arg_name == sole_name,
+        _ => false,
+    }
+}
+
+fn path_arg_has_parent(path_arg: &str) -> bool {
+    Path::new(path_arg)
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
 }
 
 /// When the user names exactly one **file** path, fail closed for binary,
@@ -75,6 +97,11 @@ pub(super) fn setup_multi_file(
     let cwd = global.resolve_cwd()?;
     global.check_paths_contained(&cwd, [path_arg])?;
     let target = cwd.join(path_arg);
+    // Collapse `..` after a directory symlink before the read. The joined
+    // spelling is not the file Windows opens (#2819). Containment already
+    // ran on the caller spelling.
+    let target = crate::containment::path_for_io_entry(&target)
+        .map_err(|err| anyhow::anyhow!("failed to resolve path {path_arg}: {err}"))?;
     let paths = resolve_target_paths(&target, path_arg, global)?;
     Ok((cwd, paths))
 }

@@ -73,6 +73,66 @@ fn test_mcp_setup_host_mcp_json_keys() {
 }
 
 #[test]
+fn test_mcp_setup_sole_non_text_kinds() {
+    let doc = fs::read_to_string(repo_root().join("docs/getting-started/mcp-setup.md")).unwrap();
+    for tool in ["search_files", "replace_text", "fix_whitespace"] {
+        let row = doc
+            .lines()
+            .find(|line| line.starts_with(&format!("| `{tool}` |")))
+            .unwrap_or_else(|| panic!("missing {tool} row"));
+        assert!(
+            row.contains("binary") && row.contains("invalid_encoding"),
+            "{tool} row must name binary and invalid_encoding: {row}"
+        );
+        assert!(
+            !row.to_ascii_lowercase()
+                .contains("one explicit non-text path fails with `invalid_input`"),
+            "{tool} row must not say one explicit non-text path fails with invalid_input: {row}"
+        );
+    }
+}
+
+#[test]
+fn test_mcp_setup_logging_samples_use_each_client_key() {
+    let doc = fs::read_to_string(repo_root().join("docs/getting-started/mcp-setup.md")).unwrap();
+    let logging_at = doc
+        .find("### Configuring logging in your MCP client")
+        .expect("logging section");
+    let logging = &doc[logging_at..];
+    let end = logging.find("\n## ").unwrap_or(logging.len());
+    let logging = &logging[..end];
+
+    let vscode_at = logging
+        .find("#### VS Code logging")
+        .expect("VS Code logging heading");
+    let vscode = &logging[vscode_at..];
+    assert!(
+        vscode.contains("\"servers\""),
+        "VS Code logging sample must use servers"
+    );
+    assert!(
+        !vscode.contains("mcpServers"),
+        "VS Code logging sample must not use mcpServers"
+    );
+
+    for heading in ["#### Claude Desktop logging", "#### Cursor logging"] {
+        let at = logging
+            .find(heading)
+            .unwrap_or_else(|| panic!("missing {heading}"));
+        let slice = &logging[at..];
+        let next = slice[heading.len()..]
+            .find("\n#### ")
+            .map(|i| heading.len() + i)
+            .unwrap_or(slice.len());
+        let slice = &slice[..next];
+        assert!(
+            slice.contains("mcpServers"),
+            "{heading} must use mcpServers"
+        );
+    }
+}
+
+#[test]
 fn test_mcp_setup_documents_search_files_modes() {
     let doc = fs::read_to_string(repo_root().join("docs/getting-started/mcp-setup.md")).unwrap();
     assert!(doc.contains("literal, case-insensitive, count, file-only (`files_with_matches` / `files_without_match`), multiline, invert-match, and assert-count modes"));

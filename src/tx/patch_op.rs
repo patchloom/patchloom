@@ -1,4 +1,6 @@
-use super::execute::{TxState, read_file_content, resolve_io_entry};
+use super::execute::{
+    TxState, pending_has, read_file_content, resolve_io_entry, same_file_pending_key,
+};
 use crate::ops::patch::{ApplyHunksOptions, apply_patch_with_loader};
 use crate::plan::Operation;
 
@@ -85,7 +87,7 @@ pub(crate) fn execute_patch_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::
                     // binary. Hunked loader already put text in pending;
                     // keep that original.
                     let stage_pair = if crate::ops::file::is_regular_file_for_backup(&file_path)
-                        && !tx.pending.contains_key(&file_path)
+                        && !pending_has(tx.pending, &file_path)
                     {
                         if let Some(content) = crate::files::read_text_file(&file_path) {
                             Some(content)
@@ -154,14 +156,15 @@ pub(crate) fn execute_patch_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::
                     tx.renames.push((from_path.clone(), to_path.clone()));
                     tx.write_file(&to_path, result.content);
                     // Stage source delete (same as file.rename).
-                    if let Some((original, _)) = tx.pending.get(&from_path) {
+                    let from_key = same_file_pending_key(tx.pending, &from_path);
+                    if let Some((original, _)) = tx.pending.get(&from_key) {
                         let orig = original.clone();
-                        tx.pending.insert(from_path.clone(), (orig, String::new()));
+                        tx.pending.insert(from_key.clone(), (orig, String::new()));
                     } else {
                         tx.pending
-                            .insert(from_path.clone(), (String::new(), String::new()));
+                            .insert(from_key.clone(), (String::new(), String::new()));
                     }
-                    tx.deletions.insert(from_path);
+                    tx.deletions.insert(from_key);
                 } else {
                     let file_path = stage_path(tx, &result.path)?;
                     if let Some(msg) = crate::ops::patch::dest_clobber_msg(
@@ -226,7 +229,7 @@ fn execute_begin_patch(diff: &str, tx: &mut TxState<'_>) -> anyhow::Result<usize
                 // file_delete snapshot: do not follow symlink / FIFO / socket.
                 if crate::ops::file::is_regular_file_for_backup(&dest) {
                     let _ = read_file_content(tx.pending, tx.existed_before, &dest)?;
-                } else if !tx.pending.contains_key(&dest) {
+                } else if !pending_has(tx.pending, &dest) {
                     tx.existed_before.insert(dest.clone());
                     tx.pending
                         .insert(dest.clone(), (String::new(), String::new()));
@@ -271,14 +274,15 @@ fn execute_begin_patch(diff: &str, tx: &mut TxState<'_>) -> anyhow::Result<usize
                     }
                     tx.renames.push((dest.clone(), new_dest.clone()));
                     tx.write_file(&new_dest, updated);
-                    if let Some((orig, _)) = tx.pending.get(&dest) {
+                    let dest_key = same_file_pending_key(tx.pending, &dest);
+                    if let Some((orig, _)) = tx.pending.get(&dest_key) {
                         let orig = orig.clone();
-                        tx.pending.insert(dest.clone(), (orig, String::new()));
+                        tx.pending.insert(dest_key.clone(), (orig, String::new()));
                     } else {
                         tx.pending
-                            .insert(dest.clone(), (String::new(), String::new()));
+                            .insert(dest_key.clone(), (String::new(), String::new()));
                     }
-                    tx.deletions.insert(dest);
+                    tx.deletions.insert(dest_key);
                 } else {
                     tx.write_file(&dest, updated);
                 }
@@ -385,6 +389,8 @@ fn execute_search_replace(
 }
 
 fn dest_exists(tx: &TxState<'_>, path: &std::path::Path) -> bool {
+    let key = same_file_pending_key(tx.pending, path);
     !tx.deletions.contains(path)
-        && (tx.pending.contains_key(path) || crate::ops::file::path_entry_exists(path))
+        && !tx.deletions.contains(&key)
+        && (tx.pending.contains_key(&key) || crate::ops::file::path_entry_exists(path))
 }

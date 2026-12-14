@@ -62,6 +62,77 @@ def check_republish_empty_version_tag(path: Path) -> str | None:
     return None
 
 
+def isolate_job(text: str, name: str) -> str | None:
+    match = re.search(rf"(?ms)^  {re.escape(name)}:.*?(?=^  [A-Za-z0-9_-]+:|\Z)", text)
+    if not match:
+        return None
+    return match.group(0)
+
+
+def _job_if(job: str) -> str:
+    match = re.search(r"(?ms)^    if:.*?(?=^    [A-Za-z0-9_-]+:)", job)
+    return match.group(0) if match else ""
+
+
+def _first_step(job: str) -> str:
+    steps_at = job.find("\n    steps:\n")
+    if steps_at < 0:
+        return ""
+    rest = job[steps_at:]
+    match = re.search(r"(?ms)^      - (?:name:|uses:).*?(?=^      - |\Z)", rest)
+    return match.group(0) if match else ""
+
+
+def test_codeql_does_not_pass_when_changes_did_not_succeed(security: str) -> str | None:
+    """codeql-run, trivy, and dependency-review must not skip-success when the
+    paths filter failed, was cancelled, or was abandoned. Docs-only, private,
+    and a skipped changes job stay as they are (#2816)."""
+    bad = ("failure", "cancelled", "abandoned")
+    scan_jobs = ("codeql-run", "trivy", "dependency-review")
+    for name in scan_jobs:
+        job = isolate_job(security, name)
+        if job is None:
+            return f"could not isolate the {name} job"
+        job_if = _job_if(job)
+        if "needs.changes.result == 'skipped'" not in job_if:
+            return f"{name} must still run the scan when changes is skipped"
+        if "needs.changes.outputs.code == 'true'" not in job_if:
+            return f"{name} must still run the scan when code changes"
+        if "needs.changes.result == 'success'" in job_if:
+            return f"{name} must stay skipped for a docs-only changes success"
+        for result in bad:
+            if f"needs.changes.result == '{result}'" not in job_if:
+                return (
+                    f"{name} can skip successfully when changes is {result}; "
+                    "that skip must not happen"
+                )
+        step = _first_step(job)
+        if "exit 1" not in step:
+            return f"{name} must fail in its first step before any scan"
+        for result in bad:
+            if result not in step:
+                return f"{name} first step must fail when changes is {result}"
+        if "needs.changes.result == 'skipped'" in step:
+            return f"{name} must not fail the scan when changes is skipped"
+        if re.search(r"uses:\s+\S", step):
+            return f"{name} first step must exit before any action scan"
+    for name in ("codeql-run", "dependency-review"):
+        job = isolate_job(security, name)
+        if job is None or "!github.event.repository.private" not in _job_if(job or ""):
+            return f"{name} must stay skipped on private repos"
+    gate = isolate_job(security, "codeql-gate")
+    if gate is None:
+        return "could not isolate the codeql-gate job"
+    if '"$RESULT" = "skipped"' in gate:
+        return "codeql-gate must not fail a skipped scan"
+    # A paths-filter failure used to skip codeql-run. The gate then saw
+    # skipped and exited 0. The scan jobs now fail, so the gate's failure
+    # check has to be what stops that result.
+    if '[ "$RESULT" = "failure" ]' not in gate or "exit 1" not in gate:
+        return "codeql-gate must exit 1 when changes did not succeed and the scan failed"
+    return None
+
+
 def check_codeql_gate(security: str) -> str | None:
     match = re.search(r"(?ms)^  codeql-gate:.*?(?=^  [A-Za-z0-9_-]+:|\Z)", security)
     if not match:
@@ -211,6 +282,9 @@ def main() -> int:
     codeql_err = check_codeql_gate(security)
     if codeql_err:
         return fail(codeql_err)
+    changes_err = test_codeql_does_not_pass_when_changes_did_not_succeed(security)
+    if changes_err:
+        return fail(changes_err)
     for name in ("publish-chocolatey.yml", "publish-scoop.yml"):
         republish_err = check_republish_empty_version_tag(ROOT / ".github" / "workflows" / name)
         if republish_err:

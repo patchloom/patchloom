@@ -1,4 +1,4 @@
-use super::execute::TxState;
+use super::execute::{TxState, same_file_pending_key};
 use super::output::{TxSearchMatch, TxSearchResult};
 use crate::plan::Operation;
 
@@ -152,20 +152,17 @@ pub(crate) fn execute_search_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow:
     };
     let mut all_matches = Vec::new();
 
-    let mut pending_paths = Vec::new();
     let mut disk_paths = Vec::new();
+
+    // Already-staged writes: search the in-tx buffer, leave pending as-is.
+    // The buffer may be stored under another spelling of the same file.
     for file_path in &file_paths {
-        if tx.pending.contains_key(file_path) {
-            pending_paths.push(file_path);
+        let key = same_file_pending_key(tx.pending, file_path);
+        if let Some((_, content)) = tx.pending.get(&key) {
+            all_matches.extend(collect_tx_search_matches(content, file_path, &scan));
         } else {
             disk_paths.push(file_path.clone());
         }
-    }
-
-    // Already-staged writes: search the in-tx buffer, leave pending as-is.
-    for file_path in pending_paths {
-        let content = &tx.pending[file_path].1;
-        all_matches.extend(collect_tx_search_matches(content, file_path, &scan));
     }
 
     if is_dir {
