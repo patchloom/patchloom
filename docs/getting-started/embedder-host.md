@@ -12,7 +12,7 @@ CLI and library side by side, run `patchloom --version` and compare to
 `Cargo.lock` before treating CLI exit codes as a library regression. See
 [Installation: verify which binary](installation.md#verify-which-binary-and-crate-you-have).
 
-**0.32 tree-sitter graph:** `features = ["ast"]` pulls `tree-sitter` 0.27
+**0.32 tree-sitter graph:** `features = ["ast"]` pulls `tree-sitter` 0.27.3
 (`links = "tree-sitter"`). Cargo allows only one crate with that `links`
 key. A host that still pins `tree-sitter-highlight ^0.26` (or another
 `links = "tree-sitter"` crate at 0.26) cannot `cargo update -p patchloom`.
