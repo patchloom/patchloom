@@ -669,7 +669,10 @@ pub struct WritePolicyOptions {
     pub collapse_blanks: bool,
     /// Charset transform applied on write. [`CharsetMode::Keep`] leaves any
     /// existing BOM unchanged. [`CharsetMode::Utf8Bom`] ensures a leading
-    /// U+FEFF; [`CharsetMode::Utf8`] strips one.
+    /// U+FEFF; [`CharsetMode::Utf8`] strips one. [`CharsetMode::Unsupported`]
+    /// (`utf-16le`, `utf-16be`, and other tokens) is `invalid_input` here.
+    /// CLI `tidy` writes `utf-16le` and `utf-16be` back only when the file
+    /// already has that BOM.
     pub charset: CharsetMode,
     /// Optional post-Apply format/lint hooks for high-level writers (#1690).
     pub post_write: Option<PostWriteHooks>,
@@ -695,6 +698,7 @@ pub fn make_write_policy(opts: &WritePolicyOptions) -> WritePolicy {
         trim_trailing_whitespace: opts.trim_trailing_whitespace,
         collapse_blanks: opts.collapse_blanks,
         charset: opts.charset,
+        rejected_charset: None,
     }
 }
 

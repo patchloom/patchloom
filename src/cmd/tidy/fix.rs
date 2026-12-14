@@ -263,15 +263,23 @@ pub(super) fn run_fix(
     // Read --files-from once (including stdin `-`); do not re-read empty stdin.
     let files_from_list = global.read_files_from()?;
     let charset_paths = files_from_list.as_deref().unwrap_or(&paths);
-    if let Some(name) =
-        super::check::first_unsupported_editorconfig_charset(charset_paths, global, &cwd)
-    {
-        let msg = format!("editorconfig charset '{name}' is not supported; use utf-8 or utf-8-bom");
-        global.emit_error_json_kind(Some("invalid_input"), &msg)?;
-        return Ok(exit::FAILURE);
-    }
-    if let Some(err) =
-        crate::ops::file::sole_explicit_non_text_for_scan(&paths, files_from_list.as_deref(), &cwd)
+    let preflight = match super::charset::preflight_declared(
+        charset_paths,
+        &cwd,
+        global.respect_editorconfig,
+    ) {
+        Ok(decoded) => decoded,
+        Err(fatal) => {
+            global.emit_error_json_kind(Some(fatal.kind), &fatal.msg)?;
+            return Ok(exit::FAILURE);
+        }
+    };
+    if preflight.is_empty()
+        && let Some(err) = crate::ops::file::sole_explicit_non_text_for_scan(
+            &paths,
+            files_from_list.as_deref(),
+            &cwd,
+        )
     {
         {
             let kind = crate::fallback::error_kind_str(&err).unwrap_or("invalid_input");
@@ -330,22 +338,39 @@ pub(super) fn run_fix(
         ..GlobalFlags::default()
     };
 
-    let charset_err = std::sync::Mutex::new(None::<&'static str>);
+    let fatal_slot = std::sync::Mutex::new(None);
+    let decoded_slot = std::sync::Mutex::new(std::collections::HashMap::<
+        String,
+        crate::write::Utf16Endian,
+    >::new());
     let dirty: Vec<(String, String, String)> = crate::par_process_files(
         &fix_file_paths,
         glob_matcher.as_ref(),
         &glob_roots,
         |file_path| {
-            let mut policy = policy_from_flags(&policy_global, Some(file_path));
-            if let Some(name) = policy.unsupported_charset() {
-                *charset_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(name);
-                return None;
-            }
-            let original = match crate::files::read_text_file_logged(file_path, "tidy", quiet) {
-                Some(text) => text,
-                None => return None,
+            let declared =
+                match super::charset::declared_for(file_path, policy_global.respect_editorconfig) {
+                    Ok(declared) => declared,
+                    Err(fatal) => {
+                        super::charset::record_fatal(&fatal_slot, fatal);
+                        return None;
+                    }
+                };
+            let loaded = match super::charset::read_for_tidy(file_path, &declared, quiet) {
+                Ok(Some(loaded)) => loaded,
+                Ok(None) => return None,
+                Err(fatal) => {
+                    super::charset::record_fatal(&fatal_slot, fatal);
+                    return None;
+                }
             };
-            let charset = policy.charset;
+            let mut policy = policy_from_flags(&policy_global, Some(file_path));
+            let original = loaded.text;
+            let charset = if loaded.utf16.is_some() {
+                crate::write::CharsetMode::Keep
+            } else {
+                policy.charset
+            };
             policy.charset = crate::write::CharsetMode::Keep;
             let mut fixed = apply_policy(&original, &policy).into_owned();
             // Default tidy (no --normalize-eol) unmixes so tidy check is clean.
@@ -374,16 +399,27 @@ pub(super) fn run_fix(
                 .unwrap_or(file_path)
                 .to_string_lossy()
                 .to_string();
+            if let Some(endian) = loaded.utf16 {
+                decoded_slot
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .insert(rel_path.clone(), endian);
+            }
             Some((rel_path, original, fixed))
         },
     );
 
     crate::verbose!("tidy: {} file(s) need fixing", dirty.len());
-    if let Some(name) = charset_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
-        let msg = format!("editorconfig charset '{name}' is not supported; use utf-8 or utf-8-bom");
-        global.emit_error_json_kind(Some("invalid_input"), &msg)?;
+    if let Some(fatal) = fatal_slot
+        .into_inner()
+        .unwrap_or_else(|err| err.into_inner())
+    {
+        global.emit_error_json_kind(Some(fatal.kind), &fatal.msg)?;
         return Ok(crate::exit::FAILURE);
     }
+    let decoded_rel = decoded_slot
+        .into_inner()
+        .unwrap_or_else(|err| err.into_inner());
     if dirty.is_empty() {
         let all_missing = if let Some(ref files) = files_from_list {
             crate::files::all_explicit_paths_missing(files, Some(&cwd))
@@ -399,11 +435,14 @@ pub(super) fn run_fix(
             return Ok(exit::FAILURE);
         }
         // Sole re-check after scan (covers rare races); files_from already above.
-        if let Some(err) = crate::ops::file::sole_explicit_non_text_for_scan(
-            &paths,
-            files_from_list.as_deref(),
-            &cwd,
-        ) {
+        // A decoded UTF-16 file must not fall through to the NUL probe.
+        if preflight.is_empty()
+            && let Some(err) = crate::ops::file::sole_explicit_non_text_for_scan(
+                &paths,
+                files_from_list.as_deref(),
+                &cwd,
+            )
+        {
             {
                 let kind = crate::fallback::error_kind_str(&err).unwrap_or("invalid_input");
                 let msg = crate::exit::agent_error_message(&err);
@@ -418,7 +457,11 @@ pub(super) fn run_fix(
             return Ok(exit::FAILURE);
         }
         let refuse_paths: &[String] = files_from_list.as_deref().unwrap_or(&paths);
-        let refused = crate::ops::file::explicit_multi_path_non_text_refused(refuse_paths, &cwd);
+        let refused = super::charset::without_decoded_refusals(
+            crate::ops::file::explicit_multi_path_non_text_refused(refuse_paths, &cwd),
+            &preflight,
+            &cwd,
+        );
         emit_tidy_fix_output(global, &[], None, Some(false), None, skipped, refused)?;
         return Ok(exit::SUCCESS);
     }
@@ -426,13 +469,23 @@ pub(super) fn run_fix(
     let dirty_rel_paths: Vec<String> = dirty.iter().map(|(p, _, _)| p.clone()).collect();
     let precomputed = dirty;
     let guard = global.workspace_guard(&cwd)?;
-    let options = ExecuteOptions::from_global(&cwd, global, guard.as_ref()).skip_write_policy();
+    let mut decoded_utf16 = std::collections::HashMap::new();
+    for (rel, endian) in decoded_rel {
+        decoded_utf16.insert(cwd.join(rel), endian);
+    }
+    let options = ExecuteOptions::from_global(&cwd, global, guard.as_ref())
+        .skip_write_policy()
+        .with_decoded_utf16(decoded_utf16);
     let result = crate::tx::engine::stage(WriteRequest {
         source: WriteSource::Precomputed(precomputed),
         options,
     })?;
 
     let refuse_paths: &[String] = files_from_list.as_deref().unwrap_or(&paths);
-    let refused = crate::ops::file::explicit_multi_path_non_text_refused(refuse_paths, &cwd);
+    let refused = super::charset::without_decoded_refusals(
+        crate::ops::file::explicit_multi_path_non_text_refused(refuse_paths, &cwd),
+        &preflight,
+        &cwd,
+    );
     tidy_fix_output(global, result, &dirty_rel_paths, &cwd, skipped, refused)
 }

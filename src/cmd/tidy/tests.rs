@@ -1151,7 +1151,7 @@ fn check_respect_editorconfig_utf16le_is_invalid_input() {
 }
 
 #[test]
-fn check_respect_editorconfig_utf16le_walk_is_invalid_input() {
+fn check_respect_editorconfig_utf16le_walk_keeps_clean_bom_file() {
     let tmp = TempDir::new().unwrap();
     std::fs::write(
         tmp.path().join(".editorconfig"),
@@ -1176,8 +1176,12 @@ fn check_respect_editorconfig_utf16le_walk_is_invalid_input() {
     let code = run(args, &global).unwrap();
     assert_eq!(
         code,
-        exit::FAILURE,
-        "walk of a UTF-16 dest with charset=utf-16le must be invalid_input"
+        exit::SUCCESS,
+        "a clean UTF-16LE file with a matching BOM is text, not invalid_input"
+    );
+    assert_eq!(
+        std::fs::read(tmp.path().join("x.txt")).unwrap(),
+        [0xff, 0xfe, 0x68, 0x00, 0x69, 0x00, 0x0a, 0x00]
     );
 }
 
@@ -1306,4 +1310,330 @@ fn empty_scan_remask_reuses_first_walk() {
         masked.is_some(),
         "first-walk remask must fail closed after a clean unreadable collect"
     );
+}
+
+fn utf16_bytes(text: &str, le: bool) -> Vec<u8> {
+    let mut bytes = if le {
+        vec![0xff, 0xfe]
+    } else {
+        vec![0xfe, 0xff]
+    };
+    for unit in text.encode_utf16() {
+        let raw = if le {
+            unit.to_le_bytes()
+        } else {
+            unit.to_be_bytes()
+        };
+        bytes.extend_from_slice(&raw);
+    }
+    bytes
+}
+
+/// `tidy fix x.txt` rewrites a BOM-marked UTF-16LE file in that encoding.
+#[test]
+fn tidy_fix_keeps_utf16le_charset() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join(".editorconfig"),
+        "root = true\n\n[*]\ncharset = utf-16le\ninsert_final_newline = true\nend_of_line = lf\n",
+    )
+    .unwrap();
+    let file = tmp.path().join("x.txt");
+    std::fs::write(&file, utf16_bytes("hello", true)).unwrap();
+
+    let mut global = GlobalFlags::test_with_cwd(tmp.path());
+    global.respect_editorconfig = true;
+    global.apply = true;
+    let args = TidyArgs {
+        action: TidyAction::Fix {
+            paths: vec!["x.txt".to_string()],
+            dedent: None,
+            indent: None,
+            lines: None,
+        },
+        write: Default::default(),
+    };
+    let code = run(args, &global).unwrap();
+    assert_eq!(code, exit::SUCCESS, "utf-16le tidy fix must succeed");
+    let got = std::fs::read(&file).unwrap();
+    assert_eq!(
+        got,
+        utf16_bytes("hello\n", true),
+        "must stay UTF-16LE with BOM and a final newline, got {got:?}"
+    );
+}
+
+/// Same rewrite for UTF-16BE.
+#[test]
+fn tidy_fix_keeps_utf16be_charset() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join(".editorconfig"),
+        "root = true\n\n[*]\ncharset = utf-16be\ninsert_final_newline = true\nend_of_line = lf\n",
+    )
+    .unwrap();
+    let file = tmp.path().join("x.txt");
+    std::fs::write(&file, utf16_bytes("hello", false)).unwrap();
+
+    let mut global = GlobalFlags::test_with_cwd(tmp.path());
+    global.respect_editorconfig = true;
+    global.apply = true;
+    let args = TidyArgs {
+        action: TidyAction::Fix {
+            paths: vec!["x.txt".to_string()],
+            dedent: None,
+            indent: None,
+            lines: None,
+        },
+        write: Default::default(),
+    };
+    let code = run(args, &global).unwrap();
+    assert_eq!(code, exit::SUCCESS, "utf-16be tidy fix must succeed");
+    let got = std::fs::read(&file).unwrap();
+    assert_eq!(
+        got,
+        utf16_bytes("hello\n", false),
+        "must stay UTF-16BE with BOM and a final newline, got {got:?}"
+    );
+}
+
+#[test]
+fn tidy_fix_utf16le_crlf_encodes_at_write() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join(".editorconfig"),
+        "root = true\n\n[*]\ncharset = utf-16le\ninsert_final_newline = true\nend_of_line = crlf\n",
+    )
+    .unwrap();
+    let file = tmp.path().join("x.txt");
+    std::fs::write(&file, utf16_bytes("hello", true)).unwrap();
+
+    let mut global = GlobalFlags::test_with_cwd(tmp.path());
+    global.respect_editorconfig = true;
+    global.apply = true;
+    let code = run(tidy_fix_file(), &global).unwrap();
+    assert_eq!(code, exit::SUCCESS);
+    assert_eq!(
+        std::fs::read(&file).unwrap(),
+        utf16_bytes("hello\r\n", true)
+    );
+}
+
+#[test]
+fn tidy_fix_charset_unset_keeps_utf8() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join(".editorconfig"),
+        "root = true\n\n[*]\ncharset = unset\ninsert_final_newline = true\n",
+    )
+    .unwrap();
+    let file = tmp.path().join("x.txt");
+    std::fs::write(&file, b"hello").unwrap();
+
+    let mut global = GlobalFlags::test_with_cwd(tmp.path());
+    global.respect_editorconfig = true;
+    global.apply = true;
+    let code = run(tidy_fix_file(), &global).unwrap();
+    assert_eq!(code, exit::SUCCESS, "charset = unset must stay Keep");
+    assert_eq!(std::fs::read(&file).unwrap(), b"hello\n");
+}
+
+#[test]
+fn tidy_fix_utf32_names_token_and_leaves_bytes() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join(".editorconfig"),
+        "root = true\n\n[*]\ncharset = utf-32\ninsert_final_newline = true\n",
+    )
+    .unwrap();
+    let file = tmp.path().join("x.txt");
+    std::fs::write(&file, b"hello").unwrap();
+
+    let mut global = GlobalFlags::test_with_cwd(tmp.path());
+    global.respect_editorconfig = true;
+    global.apply = true;
+    let code = run(tidy_fix_file(), &global).unwrap();
+    assert_eq!(code, exit::FAILURE);
+    assert_eq!(std::fs::read(&file).unwrap(), b"hello");
+    let msg = crate::write::unsupported_charset_message("utf-32");
+    assert!(msg.contains("utf-32"), "{msg}");
+}
+
+#[test]
+fn tidy_fix_utf8_without_bom_is_not_transcoded() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join(".editorconfig"),
+        "root = true\n\n[*]\ncharset = utf-16le\ninsert_final_newline = true\n",
+    )
+    .unwrap();
+    let file = tmp.path().join("x.txt");
+    std::fs::write(&file, b"hello\n").unwrap();
+
+    let mut global = GlobalFlags::test_with_cwd(tmp.path());
+    global.respect_editorconfig = true;
+    global.apply = true;
+    let code = run(tidy_fix_file(), &global).unwrap();
+    assert_eq!(code, exit::FAILURE);
+    assert_eq!(std::fs::read(&file).unwrap(), b"hello\n");
+}
+
+#[test]
+fn tidy_check_walk_utf32_is_not_clean() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join(".editorconfig"),
+        "root = true\n\n[*]\ncharset = utf-32\n",
+    )
+    .unwrap();
+    let file = tmp.path().join("x.txt");
+    let original = b"hello\n".to_vec();
+    std::fs::write(&file, &original).unwrap();
+
+    let mut global = GlobalFlags::test_with_cwd(tmp.path());
+    global.respect_editorconfig = true;
+    let code = run(tidy_check_dir(), &global).unwrap();
+    assert_eq!(code, exit::FAILURE, "utf-32 walk must not report clean");
+    assert_eq!(std::fs::read(&file).unwrap(), original);
+}
+
+#[test]
+fn tidy_check_walk_utf16le_lone_surrogate_is_not_binary() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join(".editorconfig"),
+        "root = true\n\n[*.txt]\ncharset = utf-16le\n",
+    )
+    .unwrap();
+    let file = tmp.path().join("x.txt");
+    let original = vec![0xff, 0xfe, 0x00, 0xd8];
+    std::fs::write(&file, &original).unwrap();
+
+    let mut global = GlobalFlags::test_with_cwd(tmp.path());
+    global.respect_editorconfig = true;
+    let code = run(tidy_check_dir(), &global).unwrap();
+    assert_eq!(
+        code,
+        exit::FAILURE,
+        "lone surrogate must fail the walk, not look like a skipped binary"
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), original);
+}
+
+#[test]
+fn tidy_fix_create_under_utf16le_creates_nothing() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join(".editorconfig"),
+        "root = true\n\n[*]\ncharset = utf-16le\n",
+    )
+    .unwrap();
+    let mut global = GlobalFlags::test_with_cwd(tmp.path());
+    global.respect_editorconfig = true;
+    global.apply = true;
+    let code = crate::cmd::create::run(
+        crate::cmd::create::CreateArgs {
+            file: "new.txt".into(),
+            content: Some("hello\n".into()),
+            stdin: false,
+            force: false,
+            write: Default::default(),
+        },
+        &global,
+    )
+    .unwrap_or(exit::FAILURE);
+    assert_eq!(code, exit::FAILURE);
+    assert!(
+        !tmp.path().join("new.txt").exists(),
+        "create must not write a UTF-16 or UTF-8 file"
+    );
+}
+
+#[test]
+fn tidy_fix_replace_utf8_under_utf16le_leaves_bytes() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join(".editorconfig"),
+        "root = true\n\n[*]\ncharset = utf-16le\n",
+    )
+    .unwrap();
+    let file = tmp.path().join("x.txt");
+    std::fs::write(&file, b"hello\n").unwrap();
+    let mut global = GlobalFlags::test_with_cwd(tmp.path());
+    global.respect_editorconfig = true;
+    global.apply = true;
+    let code = crate::cmd::replace::run(
+        crate::cmd::replace::ReplaceArgs {
+            old: "hello".into(),
+            new: Some("bye".into()),
+            insert_before: None,
+            insert_after: None,
+            paths: vec!["x.txt".into()],
+            literal: true,
+            regex: false,
+            if_exists: false,
+            multiline: false,
+            nth: None,
+            case_insensitive: false,
+            whole_line: false,
+            word_boundary: false,
+            range: None,
+            before_context: None,
+            after_context: None,
+            unique: false,
+            require_change: false,
+            command_position: false,
+            fuzzy: false,
+            min_fuzzy_score: None,
+            allow_absent_old: false,
+            write: Default::default(),
+        },
+        &global,
+    )
+    .unwrap_or(exit::FAILURE);
+    assert_ne!(code, exit::SUCCESS);
+    assert_eq!(std::fs::read(&file).unwrap(), b"hello\n");
+}
+
+#[test]
+fn decoded_utf16_is_not_listed_as_binary_refusal() {
+    let tmp = TempDir::new().unwrap();
+    let utf16 = tmp.path().join("a.txt");
+    let mut decoded = std::collections::HashSet::new();
+    decoded.insert(utf16);
+    let refused = Some(vec![
+        crate::ops::file::PathRefused {
+            path: "a.txt".into(),
+            reason: "binary",
+        },
+        crate::ops::file::PathRefused {
+            path: "b.bin".into(),
+            reason: "binary",
+        },
+    ]);
+    let kept = super::charset::without_decoded_refusals(refused, &decoded, tmp.path());
+    let kept = kept.expect("binary sibling stays refused");
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].path, "b.bin");
+}
+
+fn tidy_fix_file() -> TidyArgs {
+    TidyArgs {
+        action: TidyAction::Fix {
+            paths: vec!["x.txt".to_string()],
+            dedent: None,
+            indent: None,
+            lines: None,
+        },
+        write: Default::default(),
+    }
+}
+
+fn tidy_check_dir() -> TidyArgs {
+    TidyArgs {
+        action: TidyAction::Check {
+            paths: vec![".".to_string()],
+        },
+        write: Default::default(),
+    }
 }

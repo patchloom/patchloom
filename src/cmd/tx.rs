@@ -198,6 +198,7 @@ fn commit_and_finalize(
         &result.existed_before,
         ctx.cwd,
         &result.renames,
+        &std::collections::HashMap::new(),
     ) {
         Ok(session) => session,
         Err(err) => {

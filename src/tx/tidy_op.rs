@@ -55,6 +55,7 @@ pub(crate) fn execute_tidy_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::R
                 normalize_eol: EolMode::Keep,
                 collapse_blanks: false,
                 charset: crate::write::CharsetMode::Keep,
+                rejected_charset: None,
             };
             if let Some(ov) = tx.plan_write_policy {
                 policy.apply_override(ov)?;

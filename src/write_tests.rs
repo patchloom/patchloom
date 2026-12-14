@@ -597,6 +597,77 @@ mod line_endings {
     }
 
     #[test]
+    #[cfg(feature = "cli")]
+    fn charset_unset_and_missing_stay_keep() {
+        let mut props = ec4rs::Properties::new();
+        assert!(matches!(
+            charset_from_editorconfig_props(&props),
+            EditorconfigCharset::Mode(CharsetMode::Keep)
+        ));
+        props.insert_raw_for_key("charset", "unset");
+        assert!(matches!(
+            charset_from_editorconfig_props(&props),
+            EditorconfigCharset::Mode(CharsetMode::Keep)
+        ));
+    }
+
+    #[test]
+    #[cfg(feature = "cli")]
+    fn charset_utf32_is_rejected_token() {
+        let mut props = ec4rs::Properties::new();
+        props.insert_raw_for_key("charset", "utf-32");
+        match charset_from_editorconfig_props(&props) {
+            EditorconfigCharset::Rejected(token) => {
+                assert_eq!(token, "utf-32");
+                assert!(unsupported_charset_message(&token).contains("utf-32"));
+            }
+            other => panic!("expected rejected utf-32, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn atomic_create_new_utf16_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("new.txt");
+        let err = atomic_create_new_utf16(
+            &target,
+            "hello\n",
+            &WritePolicy::default(),
+            Some(Utf16Endian::Le),
+        )
+        .unwrap_err();
+        assert!(
+            crate::exit::is_invalid_input(&err),
+            "utf-16 create must be invalid_input: {err}"
+        );
+        assert!(!target.exists(), "utf-16 create must not leave a file");
+    }
+
+    #[test]
+    fn atomic_write_utf16_without_bom_does_not_write_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("x.txt");
+        fs::write(&target, b"hello\n").unwrap();
+        let err = atomic_write_utf16(
+            &target,
+            "hello\n\n",
+            &WritePolicy::default(),
+            Some(Utf16Endian::Le),
+        )
+        .unwrap_err();
+        assert!(crate::exit::is_invalid_input(&err), "{err}");
+        assert_eq!(fs::read(&target).unwrap(), b"hello\n");
+    }
+
+    #[test]
+    fn encode_utf16_crlf_is_code_units() {
+        let le = encode_utf16_with_bom("a\r\n", Utf16Endian::Le);
+        assert_eq!(le, [0xff, 0xfe, b'a', 0x00, 0x0d, 0x00, 0x0a, 0x00]);
+        let be = encode_utf16_with_bom("a\r\n", Utf16Endian::Be);
+        assert_eq!(be, [0xfe, 0xff, 0x00, b'a', 0x00, 0x0d, 0x00, 0x0a]);
+    }
+
+    #[test]
     fn trim_trailing_whitespace_crlf_endings() {
         let result = trim_trailing_whitespace("hello  \r\nworld\t\r\n");
         assert_eq!(result, "hello\r\nworld\r\n");
@@ -724,6 +795,7 @@ mod line_endings {
             normalize_eol: EolMode::Cr,
             ensure_final_newline: true,
             charset: crate::write::CharsetMode::Keep,
+            rejected_charset: None,
         };
         // Full pipeline: trim trailing ws, normalize to CR, collapse blanks, ensure final \r.
         let input = "hello  \n\n\nworld\t\n";
