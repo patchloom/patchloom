@@ -15,7 +15,8 @@ use crate::plan::{Operation, Plan, SCHEMA_VERSION};
 use crate::tx::context::EngineContext;
 use crate::tx::output::TxExecResult;
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 /// Options for staged engine execution (library-first; no clap types).
 #[derive(Debug)]
@@ -27,6 +28,9 @@ pub struct ExecuteOptions<'a> {
     /// When true, stage precomputed `new` bytes as-is (CLI tidy scan already
     /// applied per-file policy). Replace keeps the default overlay.
     pub(crate) skip_write_policy: bool,
+    /// Absolute paths tidy decoded from a matching UTF-16 BOM. Empty for
+    /// every other writer, including `files` without `cli`.
+    pub(crate) decoded_utf16: HashMap<PathBuf, crate::write::Utf16Endian>,
 }
 
 impl<'a> ExecuteOptions<'a> {
@@ -36,6 +40,7 @@ impl<'a> ExecuteOptions<'a> {
             context,
             guard,
             skip_write_policy: false,
+            decoded_utf16: HashMap::new(),
         }
     }
 
@@ -43,6 +48,17 @@ impl<'a> ExecuteOptions<'a> {
     #[must_use]
     pub(crate) fn skip_write_policy(mut self) -> Self {
         self.skip_write_policy = true;
+        self
+    }
+
+    /// Paths whose staged text was decoded from UTF-16 and must be encoded
+    /// again on commit. Not a plan field.
+    #[must_use]
+    pub(crate) fn with_decoded_utf16(
+        mut self,
+        decoded_utf16: HashMap<PathBuf, crate::write::Utf16Endian>,
+    ) -> Self {
+        self.decoded_utf16 = decoded_utf16;
         self
     }
 
@@ -111,6 +127,8 @@ pub struct ExecutionResult {
     pub has_changes: bool,
     /// Working directory used.
     pub cwd: std::path::PathBuf,
+    /// Copied from [`ExecuteOptions::decoded_utf16`]. Empty keeps UTF-8 writes.
+    pub(crate) decoded_utf16: HashMap<PathBuf, crate::write::Utf16Endian>,
 }
 
 impl ExecutionResult {
@@ -179,6 +197,7 @@ impl ExecutionResult {
             &self.exec_result.existed_before,
             &self.cwd,
             &self.exec_result.renames,
+            &self.decoded_utf16,
         )
         .map_err(commit_error_to_anyhow)
     }
@@ -249,6 +268,7 @@ pub fn execute_precomputed(
     }
 
     let cwd = options.cwd().to_path_buf();
+    let decoded_utf16 = options.decoded_utf16;
     let ctx = &options.context;
     crate::verbose!(
         "engine: precomputed via EngineContext cwd={}",
@@ -262,11 +282,15 @@ pub fn execute_precomputed(
         let abs_path = cwd.join(&rel_path);
         let exists = crate::ops::file::path_entry_exists(&abs_path);
         if exists {
-            let disk = crate::files::read_text_file(&abs_path).ok_or_else(|| {
-                crate::exit::ConflictsError {
-                    msg: format!("file changed after scan: {rel_path}"),
-                }
-            })?;
+            let disk = if let Some(endian) = decoded_utf16.get(&abs_path).copied() {
+                crate::write::decode_utf16_file(&abs_path, endian)?
+            } else {
+                crate::files::read_text_file(&abs_path).ok_or_else(|| {
+                    crate::exit::ConflictsError {
+                        msg: format!("file changed after scan: {rel_path}"),
+                    }
+                })?
+            };
             if disk.as_str() != original {
                 return Err(crate::exit::ConflictsError {
                     msg: format!("file changed after scan: {rel_path}"),
@@ -320,6 +344,7 @@ pub fn execute_precomputed(
         exec_result,
         has_changes: !no_effective_changes,
         cwd,
+        decoded_utf16,
     })
 }
 
@@ -385,6 +410,7 @@ fn execute_plan_inner(
     };
 
     let cwd = options.cwd().to_path_buf();
+    let decoded_utf16 = options.decoded_utf16;
     let structured = options.context.json || options.context.jsonl;
     let result = super::execute_and_collect(
         &plan,
@@ -400,6 +426,7 @@ fn execute_plan_inner(
         exec_result: result,
         has_changes,
         cwd,
+        decoded_utf16,
     })
 }
 

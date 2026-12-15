@@ -13,6 +13,7 @@ pub struct TidyIssue {
     pub line: Option<usize>,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn check_file(
     path: &Path,
     quiet: bool,
@@ -23,6 +24,16 @@ pub(super) fn check_file(
     let Some(text) = crate::files::read_text_file_logged(path, "tidy", quiet) else {
         return Vec::new();
     };
+    issues_in_text(path, &text, eol_target, check_trailing_ws, charset)
+}
+
+pub(super) fn issues_in_text(
+    path: &Path,
+    text: &str,
+    eol_target: Option<crate::write::EolMode>,
+    check_trailing_ws: bool,
+    charset: crate::write::CharsetMode,
+) -> Vec<TidyIssue> {
     let data = text.as_bytes();
 
     let path_str = path.to_string_lossy().into_owned();
@@ -54,7 +65,7 @@ pub(super) fn check_file(
     }
 
     // Check missing final newline. A trailing CR counts when that is the file EOL.
-    let eol = crate::write::detect_eol(&text);
+    let eol = crate::write::detect_eol(text);
     let has_final_newline = data.ends_with(b"\n") || (eol == "\r" && data.ends_with(b"\r"));
     if !data.is_empty() && !has_final_newline {
         issues.push(TidyIssue {
@@ -120,7 +131,7 @@ pub(super) fn check_file(
     if !check_trailing_ws {
         return issues;
     }
-    for (line_idx, line) in crate::ops::file::text_lines(&text).enumerate() {
+    for (line_idx, line) in crate::ops::file::text_lines(text).enumerate() {
         if line.is_empty() {
             continue;
         }
@@ -136,12 +147,6 @@ pub(super) fn check_file(
     issues
 }
 
-struct EditorconfigCheck {
-    eol: Option<crate::write::EolMode>,
-    trim: bool,
-    charset: crate::write::CharsetMode,
-}
-
 fn unsupported_charset_issue(name: &'static str) -> &'static str {
     match name {
         "utf-16le" => "editorconfig charset 'utf-16le' is not supported; use utf-8 or utf-8-bom",
@@ -150,82 +155,13 @@ fn unsupported_charset_issue(name: &'static str) -> &'static str {
     }
 }
 
-/// Resolve EOL, trailing-whitespace, and charset from `.editorconfig`
-/// in a single parse pass.
-#[cfg(feature = "cli")]
-fn editorconfig_check_props(path: &Path) -> EditorconfigCheck {
-    let props = match ec4rs::properties_of(path) {
-        Ok(p) => p,
-        Err(_) => {
-            return EditorconfigCheck {
-                eol: None,
-                trim: true,
-                charset: crate::write::CharsetMode::Keep,
-            };
-        }
-    };
-    let eol = props
-        .get::<ec4rs::property::EndOfLine>()
-        .ok()
-        .map(|val| match val {
-            ec4rs::property::EndOfLine::Lf => crate::write::EolMode::Lf,
-            ec4rs::property::EndOfLine::CrLf => crate::write::EolMode::Crlf,
-            ec4rs::property::EndOfLine::Cr => crate::write::EolMode::Cr,
-        });
-    let trim = match props.get::<ec4rs::property::TrimTrailingWs>() {
-        Ok(ec4rs::property::TrimTrailingWs::Value(v)) => v,
-        _ => true,
-    };
-    let charset = crate::write::charset_from_editorconfig_props(&props);
-    EditorconfigCheck { eol, trim, charset }
-}
-
-/// First explicit file (not a directory) whose EditorConfig charset we
-/// cannot apply. Checked before the binary peel so a UTF-16 dest is
-/// `invalid_input`, not a silent skip or sole `binary`.
-pub(super) fn first_unsupported_editorconfig_charset(
-    paths: &[String],
-    global: &GlobalFlags,
-    cwd: &Path,
-) -> Option<&'static str> {
-    if !global.respect_editorconfig {
-        return None;
-    }
-    for p in paths {
-        let abs = {
-            let raw = Path::new(p);
-            if raw.is_absolute() {
-                raw.to_path_buf()
-            } else {
-                cwd.join(raw)
-            }
-        };
-        if abs.is_dir() {
-            continue;
-        }
-        if let crate::write::CharsetMode::Unsupported(name) = editorconfig_check_props(&abs).charset
-        {
-            return Some(name);
-        }
-    }
-    None
-}
-
-/// Stub for non-CLI builds.
-#[cfg(not(feature = "cli"))]
-fn editorconfig_check_props(_path: &Path) -> EditorconfigCheck {
-    EditorconfigCheck {
-        eol: None,
-        trim: true,
-        charset: crate::write::CharsetMode::Keep,
-    }
-}
-
 /// First walk plus issues. Remask reuses `scanned`; keep this off the
 /// public [`TidyIssue`] surface (crate-private, not a library type).
 pub(crate) struct CollectedIssues {
     pub issues: Vec<TidyIssue>,
     pub scanned: Vec<std::path::PathBuf>,
+    pub fatal: Option<super::charset::TidyFatal>,
+    pub decoded: std::collections::HashSet<std::path::PathBuf>,
 }
 
 /// Collect all issues from the given paths, honouring .gitignore and optional
@@ -272,33 +208,52 @@ pub(crate) fn collect_issues_with_list(
     let quiet = global.quiet || global.json || global.jsonl;
     let eol_target = global.normalize_eol;
     let respect_ec = global.respect_editorconfig;
+    let fatal_slot = std::sync::Mutex::new(None);
+    let decoded_slot = std::sync::Mutex::new(std::collections::HashSet::new());
     let file_issues: Vec<Vec<TidyIssue>> =
         crate::par_process_files(&file_paths, glob_matcher.as_ref(), &glob_roots, |path| {
-            // Resolve per-file EOL target: explicit --normalize-eol takes
-            // precedence; otherwise consult .editorconfig when
-            // --respect-editorconfig is set.
-            // Resolve editorconfig properties once per file (avoid
-            // double-parsing .editorconfig when both EOL and trailing-WS
-            // settings are needed).
+            let declared = match super::charset::declared_for(path, respect_ec) {
+                Ok(declared) => declared,
+                Err(fatal) => {
+                    super::charset::record_fatal(&fatal_slot, fatal);
+                    return None;
+                }
+            };
+            let loaded = match super::charset::read_for_tidy(path, &declared, quiet) {
+                Ok(Some(loaded)) => loaded,
+                Ok(None) => return None,
+                Err(fatal) => {
+                    super::charset::record_fatal(&fatal_slot, fatal);
+                    return None;
+                }
+            };
+            if loaded.utf16.is_some() {
+                decoded_slot
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .insert(path.to_path_buf());
+            }
             let (file_eol_target, check_trailing_ws, charset) = if respect_ec {
-                let ec = editorconfig_check_props(path);
                 if eol_target.is_none() {
-                    (ec.eol, ec.trim, ec.charset)
+                    (declared.eol, declared.trim, declared.mode)
                 } else {
-                    (eol_target, true, ec.charset)
+                    (eol_target, true, declared.mode)
                 }
             } else {
                 (eol_target, true, crate::write::CharsetMode::Keep)
             };
-
-            if let crate::write::CharsetMode::Unsupported(name) = charset {
-                return Some(vec![TidyIssue {
-                    path: path.to_string_lossy().into_owned(),
-                    issue: unsupported_charset_issue(name),
-                    line: None,
-                }]);
-            }
-            let issues = check_file(path, quiet, file_eol_target, check_trailing_ws, charset);
+            let charset = if loaded.utf16.is_some() {
+                crate::write::CharsetMode::Keep
+            } else {
+                charset
+            };
+            let issues = issues_in_text(
+                path,
+                &loaded.text,
+                file_eol_target,
+                check_trailing_ws,
+                charset,
+            );
             if issues.is_empty() {
                 None
             } else {
@@ -309,6 +264,12 @@ pub(crate) fn collect_issues_with_list(
     Ok(CollectedIssues {
         issues: file_issues.into_iter().flatten().collect(),
         scanned: file_paths,
+        fatal: fatal_slot
+            .into_inner()
+            .unwrap_or_else(|err| err.into_inner()),
+        decoded: decoded_slot
+            .into_inner()
+            .unwrap_or_else(|err| err.into_inner()),
     })
 }
 
@@ -401,13 +362,23 @@ pub(super) fn run_check(paths: &[String], global: &GlobalFlags) -> anyhow::Resul
     // Read --files-from once (including stdin `-`); do not re-read empty stdin.
     let files_from_list = global.read_files_from()?;
     let charset_paths = files_from_list.as_deref().unwrap_or(paths);
-    if let Some(name) = first_unsupported_editorconfig_charset(charset_paths, global, &cwd) {
-        let msg = format!("editorconfig charset '{name}' is not supported; use utf-8 or utf-8-bom");
-        global.emit_error_json_kind(Some("invalid_input"), &msg)?;
-        return Ok(exit::FAILURE);
-    }
-    if let Some(err) =
-        crate::ops::file::sole_explicit_non_text_for_scan(paths, files_from_list.as_deref(), &cwd)
+    let preflight = match super::charset::preflight_declared(
+        charset_paths,
+        &cwd,
+        global.respect_editorconfig,
+    ) {
+        Ok(decoded) => decoded,
+        Err(fatal) => {
+            global.emit_error_json_kind(Some(fatal.kind), &fatal.msg)?;
+            return Ok(exit::FAILURE);
+        }
+    };
+    if preflight.is_empty()
+        && let Some(err) = crate::ops::file::sole_explicit_non_text_for_scan(
+            paths,
+            files_from_list.as_deref(),
+            &cwd,
+        )
     {
         {
             let kind = crate::fallback::error_kind_str(&err).unwrap_or("invalid_input");
@@ -425,8 +396,19 @@ pub(super) fn run_check(paths: &[String], global: &GlobalFlags) -> anyhow::Resul
     };
     let refuse_paths: &[String] = files_from_list.as_deref().unwrap_or(paths);
     let refused = crate::ops::file::explicit_multi_path_non_text_refused(refuse_paths, &cwd);
-    let CollectedIssues { issues, scanned } =
-        collect_issues_with_list(paths, global, files_from_list.as_deref())?;
+    let CollectedIssues {
+        issues,
+        scanned,
+        fatal,
+        decoded,
+    } = collect_issues_with_list(paths, global, files_from_list.as_deref())?;
+    if let Some(fatal) = fatal {
+        global.emit_error_json_kind(Some(fatal.kind), &fatal.msg)?;
+        return Ok(exit::FAILURE);
+    }
+    let mut decoded = decoded;
+    decoded.extend(preflight);
+    let refused = super::charset::without_decoded_refusals(refused, &decoded, &cwd);
     if let Some(issue) = issues.iter().find(|i| {
         i.issue.starts_with("editorconfig charset") && i.issue.contains("is not supported")
     }) {

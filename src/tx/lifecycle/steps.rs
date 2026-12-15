@@ -3,7 +3,7 @@
 use crate::exec;
 use crate::plan::{self, Plan};
 use crate::tx::output::{describe_exit_status, describe_lifecycle_cwd};
-use crate::write::{WritePolicy, atomic_write};
+use crate::write::{Utf16Endian, WritePolicy, atomic_write, atomic_write_utf16};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -303,6 +303,7 @@ pub(crate) fn revert_strict_lifecycle(
             true,
             soft_non_text,
             Some(cwd),
+            &HashMap::new(),
         ));
     }
     if let Err(failed) = restore_collateral_files(collateral) {
@@ -320,6 +321,7 @@ pub(crate) fn revert_strict_lifecycle(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn rollback_strict(
     changes: &[(PathBuf, String, String)],
     pending: &HashMap<PathBuf, (String, String)>,
@@ -328,6 +330,7 @@ pub(crate) fn rollback_strict(
     quiet: bool,
     soft_non_text: &HashSet<PathBuf>,
     cwd: Option<&Path>,
+    decoded_utf16: &HashMap<PathBuf, Utf16Endian>,
 ) -> Vec<String> {
     let noop_policy = WritePolicy::default();
     let mut errors = Vec::new();
@@ -357,7 +360,12 @@ pub(crate) fn rollback_strict(
             }
         } else if !deletions.contains(path) {
             // File existed before and was modified (not deleted): restore.
-            if let Err(e) = atomic_write(path, original, &noop_policy) {
+            if let Err(e) = atomic_write_utf16(
+                path,
+                original,
+                &noop_policy,
+                decoded_utf16.get(path).copied(),
+            ) {
                 let msg = format!("failed to restore {}: {e}", path.display());
                 if !quiet {
                     eprintln!("tx: rollback: {msg}");
@@ -391,7 +399,9 @@ pub(crate) fn rollback_strict(
                 errors.push(msg);
                 continue;
             }
-            if let Err(e) = atomic_write(path, orig, &noop_policy) {
+            if let Err(e) =
+                atomic_write_utf16(path, orig, &noop_policy, decoded_utf16.get(path).copied())
+            {
                 let msg = format!("failed to restore deleted {}: {e}", path.display());
                 if !quiet {
                     eprintln!("tx: rollback: {msg}");

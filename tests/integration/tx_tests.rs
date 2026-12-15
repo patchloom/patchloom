@@ -9691,6 +9691,7 @@ async fn test_mcp_http_search_files_round_trip() {
 
     let bin = assert_cmd::cargo::cargo_bin("patchloom");
     let mut child = tokio::process::Command::new(&bin)
+        .env_remove("PATCHLOOM_MCP_BEARER_TOKEN")
         .args(["mcp-server", "--http", "--port", "0"])
         .current_dir(dir.path())
         .stderr(std::process::Stdio::piped())
@@ -9770,6 +9771,7 @@ async fn test_mcp_http_replace_text_round_trip() {
 
     let bin = assert_cmd::cargo::cargo_bin("patchloom");
     let mut child = tokio::process::Command::new(&bin)
+        .env_remove("PATCHLOOM_MCP_BEARER_TOKEN")
         .args(["mcp-server", "--http", "--port", "0"])
         .current_dir(dir.path())
         .stderr(std::process::Stdio::piped())

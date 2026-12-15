@@ -91,14 +91,17 @@ pub(crate) fn reject_empty_import_items(items: &[String]) -> anyhow::Result<()> 
 
 /// Add import statements idempotently to source code.
 ///
-/// Skips imports that already exist. Inserts at the appropriate position
-/// (after existing imports, or after module doc comments).
+/// Skips imports that already exist. A name already inside a multiline
+/// `use`, a Go `import` block, or a parenthesized Python `from` counts
+/// as existing. Inserts at the appropriate position (after existing
+/// imports, or after module doc comments).
 pub fn add_imports(source: &str, imports_to_add: &[String], lang: Language) -> ImportsResult {
     let eol = crate::write::detect_eol(source);
     let lines: Vec<&str> = crate::ops::file::text_lines(source).collect();
     let existing = list_imports(source, lang);
     let existing_texts: std::collections::HashSet<String> =
         existing.iter().map(|i| normalize_import(&i.text)).collect();
+    let existing_names = import_keys_in(&existing, lang);
 
     let mut new_imports = Vec::new();
     for imp in imports_to_add {
@@ -106,9 +109,12 @@ pub fn add_imports(source: &str, imports_to_add: &[String], lang: Language) -> I
             continue;
         }
         let normalized = normalize_import(imp);
-        if !existing_texts.contains(&normalized) {
-            new_imports.push(format_import(imp, lang));
+        if existing_texts.contains(&normalized)
+            || names_already_present(&normalized, lang, &existing_names)
+        {
+            continue;
         }
+        new_imports.push(format_import(imp, lang));
     }
 
     if new_imports.is_empty() {
@@ -435,6 +441,627 @@ fn is_multiline_import_end(line: &str, lang: Language) -> bool {
 /// Normalize an import statement for comparison (strip trailing semicolons, whitespace).
 fn normalize_import(import: &str) -> String {
     import.trim().trim_end_matches(';').trim().to_string()
+}
+
+/// One imported name. `alias` is empty when `as` was absent or equaled `leaf`.
+/// Go and Python `import` store an empty leaf. Rust never does.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ImportKey {
+    kind: String,
+    path: Vec<String>,
+    leaf: String,
+    alias: String,
+}
+
+fn import_keys_in(
+    existing: &[ImportStatement],
+    lang: Language,
+) -> std::collections::HashSet<ImportKey> {
+    let mut keys = std::collections::HashSet::new();
+    for imp in existing {
+        let Some(found) = import_keys(&normalize_import(&imp.text), lang) else {
+            continue;
+        };
+        keys.extend(found);
+    }
+    keys
+}
+
+fn names_already_present(
+    import: &str,
+    lang: Language,
+    existing: &std::collections::HashSet<ImportKey>,
+) -> bool {
+    match import_keys(import, lang) {
+        Some(keys) if !keys.is_empty() => keys.iter().all(|key| existing.contains(key)),
+        _ => false,
+    }
+}
+
+/// Block comments and unbalanced delimiters fall back to full-text equality.
+///
+/// Line comments are removed first. A `{` or `"` inside `//` or `#` must not
+/// make a real import look unbalanced.
+fn import_keys(import: &str, lang: Language) -> Option<Vec<ImportKey>> {
+    let stripped = match lang {
+        Language::Python => strip_python_comments(import),
+        Language::Rust | Language::Go => strip_line_comments(import),
+        _ => return None,
+    };
+    if stripped.contains("/*") || stripped.contains("*/") || !delimiters_balanced(&stripped) {
+        return None;
+    }
+    match lang {
+        Language::Rust => rust_use_keys(&stripped),
+        Language::Go => go_import_keys(&stripped),
+        Language::Python => python_import_keys(&stripped),
+        _ => None,
+    }
+}
+
+fn delimiters_balanced(s: &str) -> bool {
+    let mut brace = 0i32;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut quote: Option<char> = None;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            if q == '"' && c == '\\' {
+                chars.next();
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '`' => quote = Some(c),
+            '{' => brace += 1,
+            '}' => {
+                brace -= 1;
+                if brace < 0 {
+                    return false;
+                }
+            }
+            '(' => paren += 1,
+            ')' => {
+                paren -= 1;
+                if paren < 0 {
+                    return false;
+                }
+            }
+            '[' => bracket += 1,
+            ']' => {
+                bracket -= 1;
+                if bracket < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    quote.is_none() && brace == 0 && paren == 0 && bracket == 0
+}
+
+fn rust_use_keys(import: &str) -> Option<Vec<ImportKey>> {
+    let import = strip_line_comments(import);
+    let import = import.trim().trim_end_matches(';').trim();
+    let (vis, rest) = split_rust_vis(import)?;
+    let tree = rest.trim().trim_end_matches(';').trim();
+    let tree = tree.strip_prefix("use ")?.trim();
+    if tree.is_empty() {
+        return None;
+    }
+    let kind = if vis.is_empty() {
+        "rust".to_string()
+    } else {
+        format!("rust:{vis}")
+    };
+    let mut keys = Vec::new();
+    parse_use_tree(tree, &[], &kind, &mut keys)?;
+    if keys.is_empty() { None } else { Some(keys) }
+}
+
+fn split_rust_vis(text: &str) -> Option<(String, &str)> {
+    let text = text.trim();
+    if let Some(rest) = text.strip_prefix("pub(") {
+        let end = rest.find(')')?;
+        let inside = &rest[..end];
+        if inside.is_empty()
+            || !inside
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':' || c == ' ')
+        {
+            return None;
+        }
+        let after = rest[end + 1..].trim_start();
+        if !after.starts_with("use ") {
+            return None;
+        }
+        return Some((format!("pub({inside})"), after));
+    }
+    if let Some(rest) = text.strip_prefix("pub ") {
+        if rest.starts_with("use ") {
+            return Some(("pub".to_string(), rest));
+        }
+        return None;
+    }
+    if text.starts_with("use ") {
+        return Some((String::new(), text));
+    }
+    None
+}
+
+enum UseShape<'a> {
+    Plain,
+    Grouped { before: &'a str, inner: &'a str },
+}
+
+fn use_shape(s: &str) -> Option<UseShape<'_>> {
+    let mut depth = 0i32;
+    let mut open = None;
+    for (i, c) in s.char_indices() {
+        match c {
+            '{' => {
+                if depth == 0 {
+                    open = Some(i);
+                }
+                depth += 1;
+            }
+            '}' => {
+                depth -= 1;
+                if depth < 0 {
+                    return None;
+                }
+                if depth == 0 {
+                    let start = open?;
+                    if !s[i + 1..].trim().is_empty() {
+                        return None;
+                    }
+                    return Some(UseShape::Grouped {
+                        before: s[..start].trim(),
+                        inner: &s[start + 1..i],
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth == 0 {
+        Some(UseShape::Plain)
+    } else {
+        None
+    }
+}
+
+fn parse_use_tree(
+    input: &str,
+    prefix: &[String],
+    kind: &str,
+    out: &mut Vec<ImportKey>,
+) -> Option<()> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Some(());
+    }
+    match use_shape(input)? {
+        UseShape::Grouped { before, inner } => {
+            let before = before.trim().trim_end_matches("::").trim();
+            let mut path = prefix.to_vec();
+            if !before.is_empty() {
+                path.extend(split_rust_path(before)?);
+            }
+            let mut any = false;
+            for part in split_top_level(inner, ',')? {
+                let part = part.trim();
+                if part.is_empty() {
+                    continue;
+                }
+                any = true;
+                parse_use_tree(part, &path, kind, out)?;
+            }
+            if any { Some(()) } else { None }
+        }
+        UseShape::Plain => {
+            if let Some(path) = glob_path(input) {
+                return push_rust_glob(path, prefix, kind, out);
+            }
+            if let Some((name, alias)) = split_as(input) {
+                return push_rust_name(name, alias, prefix, kind, out);
+            }
+            push_rust_name(input, "", prefix, kind, out)
+        }
+    }
+}
+
+fn glob_path(s: &str) -> Option<&str> {
+    let s = s.trim();
+    if s == "*" {
+        return Some("");
+    }
+    let path = s.strip_suffix("::*")?.trim();
+    if path.is_empty() { None } else { Some(path) }
+}
+
+fn push_rust_glob(
+    path: &str,
+    prefix: &[String],
+    kind: &str,
+    out: &mut Vec<ImportKey>,
+) -> Option<()> {
+    let mut segs = prefix.to_vec();
+    if !path.is_empty() {
+        segs.extend(split_rust_path(path)?);
+    }
+    if segs.is_empty() {
+        return None;
+    }
+    out.push(ImportKey {
+        kind: kind.to_string(),
+        path: segs,
+        leaf: "*".to_string(),
+        alias: String::new(),
+    });
+    Some(())
+}
+
+/// `foo::self` is the same name as `foo`. Drop a trailing `self`, then the
+/// last segment is the leaf.
+fn push_rust_name(
+    name: &str,
+    alias: &str,
+    prefix: &[String],
+    kind: &str,
+    out: &mut Vec<ImportKey>,
+) -> Option<()> {
+    let mut segs = prefix.to_vec();
+    segs.extend(split_rust_path(name)?);
+    if segs.len() > 1 && segs.last().is_some_and(|seg| seg == "self") {
+        segs.pop();
+    }
+    let leaf = segs.pop()?;
+    if leaf.is_empty() {
+        return None;
+    }
+    let alias = alias.trim();
+    let alias = if alias.is_empty() || alias == leaf {
+        String::new()
+    } else if is_ident(alias) {
+        alias.to_string()
+    } else {
+        return None;
+    };
+    out.push(ImportKey {
+        kind: kind.to_string(),
+        path: segs,
+        leaf,
+        alias,
+    });
+    Some(())
+}
+
+fn split_rust_path(path: &str) -> Option<Vec<String>> {
+    let path = path.trim();
+    if path.is_empty() {
+        return None;
+    }
+    let mut segs = Vec::new();
+    for seg in path.split("::") {
+        let seg = seg.trim();
+        if !is_ident(seg) {
+            return None;
+        }
+        segs.push(seg.to_string());
+    }
+    Some(segs)
+}
+
+fn split_as(s: &str) -> Option<(&str, &str)> {
+    let (name, alias) = s.trim().split_once(" as ")?;
+    let name = name.trim();
+    let alias = alias.trim();
+    if name.is_empty() || alias.is_empty() || alias.contains(" as ") {
+        return None;
+    }
+    Some((name, alias))
+}
+
+fn go_import_keys(import: &str) -> Option<Vec<ImportKey>> {
+    let import = import.trim().trim_end_matches(';').trim();
+    let rest = import.strip_prefix("import")?.trim_start();
+    let owned;
+    let body = if let Some(inner) = rest.strip_prefix('(') {
+        let end = inner.rfind(')')?;
+        if !inner[end + 1..].trim().is_empty() {
+            return None;
+        }
+        owned = inner[..end].to_string();
+        owned.as_str()
+    } else {
+        rest
+    };
+    let mut keys = Vec::new();
+    for line in body.split([';', '\n']) {
+        let line = strip_unquoted_line_comment(line)
+            .trim()
+            .trim_end_matches(',')
+            .trim();
+        if line.is_empty() {
+            continue;
+        }
+        keys.push(parse_go_spec(line)?);
+    }
+    if keys.is_empty() { None } else { Some(keys) }
+}
+
+/// The quoted path is one segment. `.` and `_` are aliases, not the bare import.
+fn parse_go_spec(spec: &str) -> Option<ImportKey> {
+    let spec = spec.trim();
+    let (alias, quoted) = if spec.starts_with('"') || spec.starts_with('`') {
+        ("", spec)
+    } else {
+        let mut parts = spec.split_whitespace();
+        let alias = parts.next()?;
+        let quoted = parts.next()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        if alias != "." && alias != "_" && !is_ident(alias) {
+            return None;
+        }
+        (alias, quoted)
+    };
+    let path = unquote(quoted)?;
+    if path.is_empty() {
+        return None;
+    }
+    Some(ImportKey {
+        kind: "go".to_string(),
+        path: vec![path],
+        leaf: String::new(),
+        alias: alias.to_string(),
+    })
+}
+
+fn unquote(s: &str) -> Option<String> {
+    let s = s.trim();
+    let q = s.chars().next()?;
+    if q != '"' && q != '`' {
+        return None;
+    }
+    let inner = s[q.len_utf8()..].strip_suffix(q)?;
+    if inner.contains(q) {
+        return None;
+    }
+    Some(inner.to_string())
+}
+
+fn python_import_keys(import: &str) -> Option<Vec<ImportKey>> {
+    let import = strip_python_comments(import);
+    let import = import.trim().trim_end_matches(';').trim();
+    if let Some(rest) = import.strip_prefix("import ") {
+        return python_plain_imports(rest.trim());
+    }
+    if let Some(rest) = import.strip_prefix("from ") {
+        return python_from_imports(rest.trim());
+    }
+    None
+}
+
+fn python_plain_imports(rest: &str) -> Option<Vec<ImportKey>> {
+    let mut keys = Vec::new();
+    for part in split_top_level(rest, ',')? {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (name, alias) = match split_as(part) {
+            Some(pair) => pair,
+            None => (part, ""),
+        };
+        if !alias.is_empty() && !is_ident(alias) {
+            return None;
+        }
+        keys.push(ImportKey {
+            kind: "py-import".to_string(),
+            path: split_py_module(name)?,
+            leaf: String::new(),
+            alias: alias.to_string(),
+        });
+    }
+    if keys.is_empty() { None } else { Some(keys) }
+}
+
+fn python_from_imports(rest: &str) -> Option<Vec<ImportKey>> {
+    let (module, names) = rest.split_once(" import ")?;
+    let path = split_py_module(module)?;
+    let inner = paren_list(names.trim())?;
+    let mut keys = Vec::new();
+    for part in split_top_level(inner, ',')? {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (name, alias) = match split_as(part) {
+            Some(pair) => pair,
+            None => (part, ""),
+        };
+        if name == "*" {
+            if !alias.is_empty() {
+                return None;
+            }
+            keys.push(ImportKey {
+                kind: "py-from".to_string(),
+                path: path.clone(),
+                leaf: "*".to_string(),
+                alias: String::new(),
+            });
+            continue;
+        }
+        if !is_ident(name) || (!alias.is_empty() && !is_ident(alias)) {
+            return None;
+        }
+        let alias = if alias.is_empty() || alias == name {
+            String::new()
+        } else {
+            alias.to_string()
+        };
+        keys.push(ImportKey {
+            kind: "py-from".to_string(),
+            path: path.clone(),
+            leaf: name.to_string(),
+            alias,
+        });
+    }
+    if keys.is_empty() { None } else { Some(keys) }
+}
+
+fn paren_list(names: &str) -> Option<&str> {
+    if let Some(rest) = names.strip_prefix('(') {
+        let end = rest.rfind(')')?;
+        if rest[end + 1..].trim().is_empty() {
+            Some(rest[..end].trim())
+        } else {
+            None
+        }
+    } else if names.contains('(') || names.contains(')') {
+        None
+    } else {
+        Some(names)
+    }
+}
+
+fn split_py_module(module: &str) -> Option<Vec<String>> {
+    let module = module.trim();
+    if module.is_empty() {
+        return None;
+    }
+    let mut segs = Vec::new();
+    let mut rest = module;
+    while let Some(next) = rest.strip_prefix('.') {
+        segs.push(".".to_string());
+        rest = next;
+    }
+    if rest.is_empty() {
+        return if segs.is_empty() { None } else { Some(segs) };
+    }
+    for part in rest.split('.') {
+        if !is_ident(part) {
+            return None;
+        }
+        segs.push(part.to_string());
+    }
+    Some(segs)
+}
+
+fn split_top_level(s: &str, sep: char) -> Option<Vec<&str>> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut brace = 0i32;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut quote: Option<char> = None;
+    for (i, c) in s.char_indices() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '`' => quote = Some(c),
+            '{' => brace += 1,
+            '}' => brace -= 1,
+            '(' => paren += 1,
+            ')' => paren -= 1,
+            '[' => bracket += 1,
+            ']' => bracket -= 1,
+            c if c == sep && brace == 0 && paren == 0 && bracket == 0 => {
+                parts.push(&s[start..i]);
+                start = i + c.len_utf8();
+            }
+            _ => {}
+        }
+        if brace < 0 || paren < 0 || bracket < 0 {
+            return None;
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    parts.push(&s[start..]);
+    Some(parts)
+}
+
+fn is_ident(seg: &str) -> bool {
+    let seg = match seg.strip_prefix("r#") {
+        Some(rest) => rest,
+        None => seg,
+    };
+    let mut chars = seg.chars();
+    match chars.next() {
+        Some(c) if c == '_' || c.is_ascii_alphabetic() => {}
+        _ => return false,
+    }
+    chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
+fn strip_line_comments(s: &str) -> String {
+    let mut out = String::new();
+    for line in s.split_inclusive('\n') {
+        let (body, newline) = line_body(line);
+        out.push_str(strip_unquoted_line_comment(body));
+        if newline {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn strip_python_comments(s: &str) -> String {
+    let mut out = String::new();
+    for line in s.split_inclusive('\n') {
+        let (body, newline) = line_body(line);
+        let code = match body.find('#') {
+            Some(i) => body[..i].trim_end(),
+            None => body.trim_end(),
+        };
+        out.push_str(code);
+        if newline {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn line_body(line: &str) -> (&str, bool) {
+    match line.strip_suffix('\n') {
+        Some(body) => (body, true),
+        None => (line, false),
+    }
+}
+
+fn strip_unquoted_line_comment(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    let mut chars = line.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        if c == '"' || c == '`' {
+            quote = Some(c);
+            continue;
+        }
+        if c == '/' && chars.peek().is_some_and(|(_, next)| *next == '/') {
+            return line[..i].trim_end();
+        }
+    }
+    line
 }
 
 /// Extract individual imported names from a multi-line import block.
@@ -1043,5 +1670,248 @@ mod tests {
             "whitespace-only import item must classify as invalid_input: {err}"
         );
         reject_empty_import_items(&["use std::io;".into()]).expect("non-empty item");
+    }
+
+    #[test]
+    fn add_import_skips_name_already_in_multiline_block() {
+        let source = "use std::collections::{\n    HashMap,\n    HashSet,\n};\n";
+        let result = add_imports(
+            source,
+            &["use std::collections::HashMap".into()],
+            Language::Rust,
+        );
+        assert_eq!(result.added, 0);
+        assert_eq!(result.content, source);
+        assert!(
+            !result.content.contains("use std::collections::HashMap;"),
+            "must not append a duplicate single-line import: {}",
+            result.content
+        );
+
+        let result = add_imports(source, &["use std::io".into()], Language::Rust);
+        assert_eq!(result.added, 1);
+        assert!(result.content.contains("use std::io;"));
+    }
+
+    #[test]
+    fn add_import_skips_name_when_comment_has_a_quote() {
+        let source = "use std::collections::{\n    HashMap, // {\n    HashSet,\n};\n";
+        let result = add_imports(
+            source,
+            &["use std::collections::HashMap".into()],
+            Language::Rust,
+        );
+        assert_eq!(result.added, 0);
+        assert_eq!(result.content, source);
+    }
+
+    #[test]
+    fn add_import_name_match_rules() {
+        let go = "import (\n\t\"fmt\"\n\t\"os\"\n)\n\nfunc main() {}\n";
+        let result = add_imports(go, &["import \"fmt\"".into()], Language::Go);
+        assert_eq!(result.added, 0);
+        assert_eq!(result.content, go);
+        let result = add_imports(go, &["import \"net\"".into()], Language::Go);
+        assert_eq!(result.added, 1);
+        assert!(result.content.contains("import \"net\""));
+
+        let go_path = "import (\n\t\"net/http\"\n)\n";
+        let result = add_imports(go_path, &["import \"net/http\"".into()], Language::Go);
+        assert_eq!(result.added, 0);
+        assert_eq!(result.content, go_path);
+        let result = add_imports(go_path, &["import \"net\"".into()], Language::Go);
+        assert_eq!(result.added, 1);
+
+        let go_dot = "import (\n\t. \"fmt\"\n)\n";
+        let result = add_imports(go_dot, &["import \"fmt\"".into()], Language::Go);
+        assert_eq!(result.added, 1, "dot import is not the bare path");
+        let result = add_imports(go_dot, &["import . \"fmt\"".into()], Language::Go);
+        assert_eq!(result.added, 0);
+
+        let go_blank = "import (\n\t_ \"fmt\"\n)\n";
+        let result = add_imports(go_blank, &["import \"fmt\"".into()], Language::Go);
+        assert_eq!(result.added, 1, "blank import is not the bare path");
+        let result = add_imports(go_blank, &["import _ \"fmt\"".into()], Language::Go);
+        assert_eq!(result.added, 0);
+
+        let py = "from module import (\n    ClassA,\n    ClassB,\n)\n";
+        let result = add_imports(py, &["from module import ClassA".into()], Language::Python);
+        assert_eq!(result.added, 0);
+        assert_eq!(result.content, py);
+        let result = add_imports(py, &["from module import ClassD".into()], Language::Python);
+        assert_eq!(result.added, 1);
+        assert!(result.content.contains("from module import ClassD"));
+        assert!(
+            result
+                .content
+                .contains("from module import (\n    ClassA,\n    ClassB,\n)")
+        );
+
+        let py_alias = "from module import (\n    ClassA as A,\n)\n";
+        let result = add_imports(
+            py_alias,
+            &["from module import ClassA".into()],
+            Language::Python,
+        );
+        assert_eq!(result.added, 1, "aliased from-name is not the bare name");
+        let result = add_imports(
+            py_alias,
+            &["from module import ClassA as A".into()],
+            Language::Python,
+        );
+        assert_eq!(result.added, 0);
+
+        let py_import = "import os\n";
+        let result = add_imports(py_import, &["from os import path".into()], Language::Python);
+        assert_eq!(result.added, 1, "import and from are different kinds");
+        let result = add_imports(py, &["import module".into()], Language::Python);
+        assert_eq!(result.added, 1, "from does not cover import");
+
+        let aliased = "use std::collections::{HashMap as Map};\n";
+        let result = add_imports(
+            aliased,
+            &["use std::collections::HashMap".into()],
+            Language::Rust,
+        );
+        assert_eq!(result.added, 1, "HashMap as Map is not bare HashMap");
+        let bare = "use std::collections::{HashMap};\n";
+        let result = add_imports(
+            bare,
+            &["use std::collections::HashMap as Map".into()],
+            Language::Rust,
+        );
+        assert_eq!(result.added, 1, "bare HashMap is not HashMap as Map");
+        assert!(
+            result
+                .content
+                .contains("use std::collections::HashMap as Map;")
+        );
+        assert!(result.content.contains("use std::collections::{HashMap};"));
+
+        let same_alias = "use std::collections::HashMap as HashMap;\n";
+        let result = add_imports(
+            same_alias,
+            &["use std::collections::HashMap".into()],
+            Language::Rust,
+        );
+        assert_eq!(result.added, 0, "alias equal to the leaf is the bare name");
+
+        let group = "use std::collections::{self, HashMap};\n";
+        let result = add_imports(group, &["use std::collections".into()], Language::Rust);
+        assert_eq!(result.added, 0);
+        assert_eq!(result.content, group);
+        let result = add_imports(
+            group,
+            &["use std::collections::self".into()],
+            Language::Rust,
+        );
+        assert_eq!(result.added, 0);
+        let result = add_imports(
+            group,
+            &["use std::collections::HashMap".into()],
+            Language::Rust,
+        );
+        assert_eq!(result.added, 0);
+        let result = add_imports(
+            group,
+            &["use std::collections::HashSet".into()],
+            Language::Rust,
+        );
+        assert_eq!(result.added, 1);
+        assert!(result.content.contains("use std::collections::HashSet;"));
+        assert!(
+            result
+                .content
+                .contains("use std::collections::{self, HashMap};")
+        );
+
+        let both = "use std::collections::{\n    HashMap,\n    HashSet,\n};\n";
+        let result = add_imports(
+            both,
+            &["use std::collections::{HashMap, HashSet}".into()],
+            Language::Rust,
+        );
+        assert_eq!(result.added, 0);
+        let partial = "use std::collections::{\n    HashMap,\n};\n";
+        let result = add_imports(
+            partial,
+            &["use std::collections::{HashMap, HashSet}".into()],
+            Language::Rust,
+        );
+        assert_eq!(
+            result.added, 1,
+            "a missing name appends the whole statement"
+        );
+        assert!(
+            result
+                .content
+                .contains("use std::collections::{HashMap, HashSet};")
+        );
+        assert!(
+            result
+                .content
+                .contains("use std::collections::{\n    HashMap,\n};")
+        );
+
+        let renamed = "use std::collections::{self as coll};\n";
+        let result = add_imports(renamed, &["use std::collections".into()], Language::Rust);
+        assert_eq!(result.added, 1, "self as coll is not bare collections");
+        let renamed_same = "use std::collections::{self as collections};\n";
+        let result = add_imports(
+            renamed_same,
+            &["use std::collections".into()],
+            Language::Rust,
+        );
+        assert_eq!(result.added, 0, "self as collections matches the bare path");
+        assert_eq!(result.content, renamed_same);
+
+        let glob = "use std::collections::{*};\n";
+        let result = add_imports(glob, &["use std::collections::*".into()], Language::Rust);
+        assert_eq!(result.added, 0, "the same glob is already present");
+        let result = add_imports(
+            glob,
+            &["use std::collections::HashMap".into()],
+            Language::Rust,
+        );
+        assert_eq!(result.added, 1, "a glob does not cover a named import");
+        let result = add_imports(glob, &["use std::collections".into()], Language::Rust);
+        assert_eq!(result.added, 1, "a glob does not cover the path itself");
+        let result = add_imports(glob, &["use std::io::*".into()], Language::Rust);
+        assert_eq!(result.added, 1, "a glob covers only that same glob");
+        let named = "use std::collections::HashMap;\n";
+        let result = add_imports(named, &["use std::collections::*".into()], Language::Rust);
+        assert_eq!(result.added, 1, "a name does not cover a glob");
+
+        let plain = "use std::io;\n";
+        let result = add_imports(plain, &["use std::io".into()], Language::Rust);
+        assert_eq!(result.added, 0, "identical single-line import still skips");
+        assert_eq!(result.content, plain);
+
+        let commented = "use std::collections::{\n    HashMap, /* keep */\n};\n";
+        let result = add_imports(
+            commented,
+            &["use std::collections::HashMap".into()],
+            Language::Rust,
+        );
+        assert_eq!(
+            result.added, 1,
+            "a block comment falls back to full-text equality"
+        );
+
+        let open = "use std::collections::{\n    HashMap,\nfn main() {\n    let x = 1;\n}\n";
+        let result = add_imports(open, &["use std::io".into()], Language::Rust);
+        assert_eq!(result.added, 1);
+        assert!(result.content.contains("use std::io;"));
+        assert!(result.content.contains("fn main()"));
+        let result = add_imports(
+            open,
+            &["use std::collections::HashMap".into()],
+            Language::Rust,
+        );
+        assert_eq!(
+            result.added, 1,
+            "an unterminated block does not count later lines as imports"
+        );
+        assert!(result.content.contains("fn main()"));
     }
 }

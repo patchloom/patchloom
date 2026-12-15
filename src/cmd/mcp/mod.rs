@@ -41,6 +41,8 @@ use crate::plan::{Operation, Plan};
 // ---------------------------------------------------------------------------
 
 mod handlers;
+#[cfg(feature = "mcp-http")]
+mod http_auth;
 mod list_files;
 mod params;
 mod registry;
@@ -61,7 +63,7 @@ use params::*;
 // Re-export transport entry points for use by cmd/mod.rs.
 pub(crate) use transport::run_mcp_server;
 #[cfg(feature = "mcp-http")]
-pub(crate) use transport::{McpHttpListen, run_mcp_http_server};
+pub(crate) use transport::{McpHttpListen, resolve_bearer_token, run_mcp_http_server};
 
 use registry::{MCP_TOOL_REGISTRY, handle_simple_op, inject_strict_into_schema};
 

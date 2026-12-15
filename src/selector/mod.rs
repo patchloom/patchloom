@@ -70,7 +70,10 @@ pub fn value_matches_str(field: &serde_json::Value, pred_val: &str) -> bool {
 /// that parses as a finite number. Integer operands compare exactly when
 /// both sides are integers; otherwise `f64`. A present non-numeric field is
 /// [`InvalidInputError`](crate::exit::InvalidInputError), not a lexicographic
-/// compare. [`PredicateOp::Not`] is handled at the item level by
+/// compare. [`PredicateOp::Regex`] is an unanchored Rust regex against a
+/// string field. A present non-string is `invalid_input`. The pattern is
+/// taken from the operator; `pred_val` is ignored for regex.
+/// [`PredicateOp::Not`] is handled at the item level by
 /// [`item_matches_predicate`]; if called directly it matches JSON `false` or
 /// `null` only.
 pub fn value_matches(
@@ -82,6 +85,7 @@ pub fn value_matches(
         PredicateOp::Eq => Ok(eq_field(field, pred_val)),
         PredicateOp::Ne => Ok(!eq_field(field, pred_val)),
         PredicateOp::Not => Ok(field.is_null() || field == &serde_json::Value::Bool(false)),
+        PredicateOp::Regex(pattern) => regex_field_matches(field, &pattern),
         PredicateOp::Gt | PredicateOp::Ge | PredicateOp::Lt | PredicateOp::Le => {
             if let Some(ord) = cmp_numeric(field, pred_val) {
                 return Ok(match op {
@@ -89,7 +93,10 @@ pub fn value_matches(
                     PredicateOp::Ge => ord.is_ge(),
                     PredicateOp::Lt => ord.is_lt(),
                     PredicateOp::Le => ord.is_le(),
-                    PredicateOp::Eq | PredicateOp::Ne | PredicateOp::Not => unreachable!(),
+                    PredicateOp::Eq
+                    | PredicateOp::Ne
+                    | PredicateOp::Not
+                    | PredicateOp::Regex(_) => unreachable!(),
                 });
             }
             if as_f64(field).is_none() && as_i64(field).is_none() && as_u64(field).is_none() {
@@ -105,6 +112,25 @@ pub fn value_matches(
             })
         }
     }
+}
+
+fn regex_field_matches(
+    field: &serde_json::Value,
+    pattern: &str,
+) -> Result<bool, crate::exit::InvalidInputError> {
+    let Some(text) = field.as_str() else {
+        return Err(crate::exit::InvalidInputError {
+            msg: format!(
+                "selector regex requires a string field, found {}",
+                value_type_name(field)
+            ),
+        });
+    };
+    let source = parser::regex_source_from_predicate(pattern);
+    let re = crate::bounded_regex_builder(&source)
+        .build()
+        .map_err(|e| crate::exit::InvalidInputError { msg: e.to_string() })?;
+    Ok(re.is_match(text))
 }
 
 fn eq_field(field: &serde_json::Value, pred_val: &str) -> bool {
@@ -187,7 +213,7 @@ fn value_type_name(v: &serde_json::Value) -> &'static str {
 
 /// Whether `item` satisfies `[key op value]` / `[!key]`.
 ///
-/// Missing fields: no match for `=`, `!=`, and numeric compares (same as
+/// Missing fields: no match for `=`, `!=`, regex, and numeric compares (same as
 /// historical equality). [`PredicateOp::Not`] matches absent, JSON `false`,
 /// or `null`.
 pub fn item_matches_predicate(

@@ -3,6 +3,7 @@
 //! - [`check`]: report issues (parallel scan)
 //! - [`fix`]: dirty-file scan then engine stage + finalize_report
 
+mod charset;
 mod check;
 mod fix;
 

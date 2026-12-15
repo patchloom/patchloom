@@ -156,7 +156,15 @@ ENVIRONMENT:
         #[arg(long, requires_all = ["http", "tls_cert"])]
         tls_key: Option<std::path::PathBuf>,
 
-        /// Permit Streamable HTTP on a non-loopback bind. HTTP has no authentication.
+        /// Require `Authorization: Bearer` on Streamable HTTP.
+        /// When this flag is omitted, `PATCHLOOM_MCP_BEARER_TOKEN` is used.
+        /// The flag wins and does not read the environment.
+        #[cfg(feature = "mcp-http")]
+        #[arg(long, requires = "http", value_name = "TOKEN")]
+        bearer_token: Option<String>,
+
+        /// Permit Streamable HTTP on a non-loopback bind with no bearer token.
+        /// Does not remove a bearer token when one is also set. TLS is not authentication.
         #[cfg(feature = "mcp-http")]
         #[arg(long, requires = "http")]
         allow_unauthenticated: bool,
@@ -216,6 +224,8 @@ pub fn dispatch(cli: Cli) -> anyhow::Result<u8> {
             #[cfg(feature = "mcp-http")]
             tls_key,
             #[cfg(feature = "mcp-http")]
+            bearer_token,
+            #[cfg(feature = "mcp-http")]
             allow_unauthenticated,
             #[cfg(feature = "mcp-http")]
             allowed_host,
@@ -223,6 +233,13 @@ pub fn dispatch(cli: Cli) -> anyhow::Result<u8> {
             load_project_config(&mut global)?;
             #[cfg(feature = "mcp-http")]
             if http {
+                let bearer = match bearer_token {
+                    Some(flag) => mcp::resolve_bearer_token(Some(flag), None)?,
+                    None => {
+                        let from_env = std::env::var_os("PATCHLOOM_MCP_BEARER_TOKEN");
+                        mcp::resolve_bearer_token(None, from_env)?
+                    }
+                };
                 return mcp::run_mcp_http_server(
                     &global,
                     log,
@@ -234,6 +251,7 @@ pub fn dispatch(cli: Cli) -> anyhow::Result<u8> {
                         allow_unauthenticated,
                         allowed_hosts: &allowed_host,
                     },
+                    bearer,
                 );
             }
             mcp::run_mcp_server(&global, log)

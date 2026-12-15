@@ -1,8 +1,10 @@
 //! Commit staged changes with backup and restore-on-failure.
 
-use crate::write::{WritePolicy, atomic_create_new, atomic_write};
+use crate::write::{
+    Utf16Endian, WritePolicy, atomic_create_new, atomic_create_new_utf16, atomic_write_utf16,
+};
 use anyhow::Context;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 // ---------------------------------------------------------------------------
@@ -146,6 +148,7 @@ pub(crate) fn commit_changes(
     existed_before: &HashSet<PathBuf>,
     cwd: &Path,
     renames: &[(PathBuf, PathBuf)],
+    decoded_utf16: &HashMap<PathBuf, Utf16Endian>,
 ) -> Result<Option<String>, CommitError> {
     for (path, _, _) in changes {
         crate::backup::refuse_user_write_under_backup_dir(path)
@@ -274,7 +277,13 @@ pub(crate) fn commit_changes(
                         .with_context(|| format!("creating directory {}", parent.display()))?;
                 }
                 injected_write_failure(path)?;
-                atomic_create_new(path, new_content, &noop_policy)?;
+                write_staged(
+                    path,
+                    new_content,
+                    &noop_policy,
+                    decoded_utf16.get(path).copied(),
+                    true,
+                )?;
                 continue;
             }
             if deletions.contains(path) {
@@ -296,7 +305,13 @@ pub(crate) fn commit_changes(
                     continue;
                 }
                 injected_write_failure(path)?;
-                atomic_write(path, new_content, &noop_policy)?;
+                write_staged(
+                    path,
+                    new_content,
+                    &noop_policy,
+                    decoded_utf16.get(path).copied(),
+                    false,
+                )?;
             } else {
                 if let Some(parent) = path.parent()
                     && !parent.as_os_str().is_empty()
@@ -306,10 +321,11 @@ pub(crate) fn commit_changes(
                         .with_context(|| format!("creating directory {}", parent.display()))?;
                 }
                 injected_write_failure(path)?;
+                let endian = decoded_utf16.get(path).copied();
                 if !existed_before.contains(path) {
-                    atomic_create_new(path, new_content, &noop_policy)?;
+                    write_staged(path, new_content, &noop_policy, endian, true)?;
                 } else {
-                    atomic_write(path, new_content, &noop_policy)?;
+                    write_staged(path, new_content, &noop_policy, endian, false)?;
                 }
             }
         }
@@ -340,6 +356,23 @@ pub(crate) fn commit_changes(
     }
 
     Ok(backup_session)
+}
+
+fn write_staged(
+    path: &Path,
+    content: &str,
+    policy: &WritePolicy,
+    utf16: Option<Utf16Endian>,
+    create: bool,
+) -> anyhow::Result<()> {
+    if create {
+        match utf16 {
+            Some(endian) => atomic_create_new_utf16(path, content, policy, Some(endian)),
+            None => atomic_create_new(path, content, policy),
+        }
+    } else {
+        atomic_write_utf16(path, content, policy, utf16)
+    }
 }
 
 /// Ancestors of `path` that do not exist yet (outermost first).

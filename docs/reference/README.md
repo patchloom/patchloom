@@ -73,7 +73,7 @@ These flags shape how written content is normalized before it reaches disk.
 <!-- ref:write-flag:respect-editorconfig -->
 ### `--respect-editorconfig`
 
-- **What it does:** Reads `.editorconfig` when present and applies matching write policy (`insert_final_newline`, `end_of_line`, `trim_trailing_whitespace`, and `charset`). `charset = utf-8-bom` ensures a leading UTF-8 BOM; `charset = utf-8` does not insert one (and strips a leading BOM). `utf-16le` / `utf-16be` are `invalid_input`.
+- **What it does:** Reads `.editorconfig` when present and applies matching write policy (`insert_final_newline`, `end_of_line`, `trim_trailing_whitespace`, and `charset`). `charset = utf-8-bom` ensures a leading UTF-8 BOM; `charset = utf-8` does not insert one (and strips a leading BOM). `tidy` writes `utf-16le` and `utf-16be` back when the file already has that BOM. A file with no UTF-16 BOM is not transcoded. Create and replace still refuse those charsets.
 - **Use when:** The repo already encodes formatting policy in `.editorconfig` and Patchloom should follow it automatically.
 - **Prefer instead:** Use explicit write flags, or `tx` `write_policy`, when the command should be self-contained and not depend on repo metadata.
 
@@ -465,13 +465,14 @@ Patchloom can be used as a Rust library (disable default `cli` feature for small
 - **Notable flags:**
   - `--log <path>`: Log tool calls to a JSONL file (also settable via `PATCHLOOM_MCP_LOG` env var).
   - `--http`: Use Streamable HTTP transport instead of stdio.
-  - `--host <addr>` (default: `127.0.0.1`): Bind address (requires `--http`). Non-loopback binds require `--allow-unauthenticated`.
+  - `--host <addr>` (default: `127.0.0.1`): Bind address (requires `--http`). Non-loopback binds require `--bearer-token` or `--allow-unauthenticated`.
   - `--port <port>` (default: `8080`): Bind port (requires `--http`).
-  - `--allow-unauthenticated`: Permit HTTP on a non-loopback bind. Streamable HTTP has no token.
+  - `--bearer-token <token>`: Require `Authorization: Bearer` on Streamable HTTP (requires `--http`). When the flag is omitted, `PATCHLOOM_MCP_BEARER_TOKEN` is used. The flag wins and does not read the environment. A non-loopback bind may use this instead of `--allow-unauthenticated`. TLS does not replace the token.
+  - `--allow-unauthenticated`: Permit HTTP on a non-loopback bind with no token. Does not turn off `--bearer-token` when both are set.
   - `--allowed-host <name>`: Extra Host header name or IP to accept (requires `--http`; repeatable). The Host allowlist stays on for non-loopback binds. Defaults are `localhost`, `127.0.0.1`, and `::1`.
   - `--tls-cert <path>` / `--tls-key <path>`: TLS certificate and key PEM files for HTTPS (requires `--http`; both must be provided together).
 - **Environment:** `PATCHLOOM_MCP_SURFACE=core|full` (env only; no CLI flag). Unset or `full` keeps the full inventory (product default). `core` registers the 12-tool pack for small agents. See [README.md](../../README.md) (MCP / coding agents).
-- **Failure behavior:** Invalid bind address, TLS config, or unauthenticated non-loopback `--host` without `--allow-unauthenticated` fails startup with `error_kind: "invalid_input"` when surfaced through typed error paths.
+- **Failure behavior:** Invalid bind address, TLS config, an empty, whitespace, or non-UTF-8 bearer token, or an unauthenticated non-loopback `--host` without `--bearer-token` or `--allow-unauthenticated` fails startup with `error_kind: "invalid_input"` and does not listen.
 - **Prefer instead:** Use the CLI directly when the agent does not support MCP, or when patchloom is invoked from scripts and CI.
 - **Related:** `batch`, `tx`
 
@@ -486,7 +487,7 @@ Patchloom can be used as a Rust library (disable default `cli` feature for small
 <!-- ref:command:ast -->
 ## `ast`
 
-- **What it does:** AST-aware operations on source code (20 languages). Subcommands: `list` (extract symbol definitions), `read` (read a symbol by name), `rename` (rename identifiers, skipping strings/comments), `validate` (syntax validation), `search` (structural queries), `refs` (find references), `deps` (extract imports), `map` (ranked repo map via PageRank), `diff` (structural diff vs git refs), `impact` (transitive impact analysis), `replace` (scoped text replacement within a symbol), `replace-symbol` (replace a whole symbol span including leading docs/attributes), `delete-symbol` (remove a whole symbol span and collapse surrounding blanks), `insert` (insert source after/before/inside a symbol), `wrap` (wrap symbols or a line range), `imports` (add/remove/dedupe imports), `reorder` (reorder symbols), `group` (move symbols into a module), `move` (move symbols to another file), `extract-to-file` (extract one symbol to a new file), `split` (distribute symbols across files), `rewrite-signature` (rewrite a function signature). `list`, `read`, `replace`, `replace-symbol`, `delete-symbol`, and `validate` use the same line numbering as `search` (LF, CRLF, and a lone CR). A path containing `..` is opened at the resolved file for list, read, validate, search, refs, deps, map, impact, and diff, on the CLI and the MCP tools, and deps of one explicit binary file fails with `binary` (invalid UTF-8 with `invalid_encoding`), a directory stays a walk, `--glob` uses the resolved path, and git diff uses the repo-relative resolved name. When the resolved worktree leaf is missing, `ast diff` still asks git with that repo-relative name instead of reporting the path as outside the working directory.
+- **What it does:** AST-aware operations on source code (22 languages, including HTML and CSS). Subcommands: `list` (extract symbol definitions), `read` (read a symbol by name), `rename` (rename identifiers, skipping strings/comments), `validate` (syntax validation), `search` (structural queries), `refs` (find references), `deps` (extract imports), `map` (ranked repo map via PageRank), `diff` (structural diff vs git refs), `impact` (transitive impact analysis), `replace` (scoped text replacement within a symbol), `replace-symbol` (replace a whole symbol span including leading docs/attributes), `delete-symbol` (remove a whole symbol span and collapse surrounding blanks), `insert` (insert source after/before/inside a symbol), `wrap` (wrap symbols or a line range), `imports` (add/remove/dedupe imports), `reorder` (reorder symbols), `group` (move symbols into a module), `move` (move symbols to another file), `extract-to-file` (extract one symbol to a new file), `split` (distribute symbols across files), `rewrite-signature` (rewrite a function signature). `list`, `read`, `replace`, `replace-symbol`, `delete-symbol`, and `validate` use the same line numbering as `search` (LF, CRLF, and a lone CR). A path containing `..` is opened at the resolved file for list, read, validate, search, refs, deps, map, impact, and diff, on the CLI and the MCP tools, and deps of one explicit binary file fails with `binary` (invalid UTF-8 with `invalid_encoding`), a directory stays a walk, `--glob` uses the resolved path, and git diff uses the repo-relative resolved name. When the resolved worktree leaf is missing, `ast diff` still asks git with that repo-relative name instead of reporting the path as outside the working directory.
 - **Use when:** You need to list, read, rename, validate, search, or analyze symbols with structural awareness (skip strings, comments, and documentation). Especially useful for rename operations where the old name appears inside strings that should not be changed, and for impact analysis before refactoring. Use `replace-symbol` / `delete-symbol` when the whole definition (not a text snippet inside it) is the edit. Use `insert` / `wrap` / `imports` / `reorder` / `group` / `move` / `extract-to-file` / `split` / `rewrite-signature` when the matching plan op should run from the CLI.
 - **Prefer instead:** Use `replace --word-boundary` for quick identifier renames when AST precision is not required. Use a language server (LSP) when cross-file type-aware rename is needed.
 - **Related:** [`replace`](#replace), [`search`](#search)
@@ -814,7 +815,7 @@ Use these when the top level `doc` command is right, but you need a specific str
 - `!=` not-equal (`items[status!=disabled]`). A missing field does not match.
 - `>`, `>=`, `<`, `<=` numeric compare on JSON numbers or numeric strings (`servers[port>8000]`). The operand after the operator must parse as a number (`[port>abc]` is `invalid_input`). A present non-numeric field vs one of these operators is `invalid_input`, not a lexicographic compare. A missing field does not match.
 - `[!key]` matches when `key` is absent, JSON `false`, or `null` (`flags[!deprecated]`).
-- Regex predicates are not supported.
+- `[key=/pattern/]` is an unanchored Rust regex on a string field (`deps[name=/^@scope\//].version` matches `@scope/a`). An empty `//` or a pattern that does not compile is `invalid_input`. A present non-string field is `invalid_input`. A missing field does not match. `[!key=/pattern/]` is rejected. `[key!=/pattern/]` stays literal not-equal.
 
 Predicates can be chained: `data[type=server][port>8000]`.
 
@@ -1545,7 +1546,7 @@ The operations below are the building blocks inside `operations`.
 
 ### Backup store
 
-Sessions live in the store root (`<store>/<timestamp>`), and a pre-existing `.patchloom/backups` inside that store does not hide them.
+Sessions live in the store root (`<store>/<timestamp>`), and a pre-existing `.patchloom/backups` inside that store does not hide them. The store is visible to Apply on every thread while the guard is alive.
 
 ### Shell command-position for embedders
 

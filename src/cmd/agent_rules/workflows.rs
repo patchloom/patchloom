@@ -132,7 +132,7 @@ pub(crate) fn append_workflows(
     if show_cli {
         out.push_str(
             "## AST-aware operations\n\n\
-             Tree-sitter-backed operations that understand code structure (20 languages).\n\n\
+             Tree-sitter-backed operations that understand code structure (22 languages, including HTML and CSS).\n\n\
              ```bash\n\
              # Rename an identifier across a file, skipping strings and comments\n\
              # (path first, then --old / --new)\n\

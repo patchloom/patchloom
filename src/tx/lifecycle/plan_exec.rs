@@ -283,6 +283,7 @@ pub fn execute_plan_direct(
         &result.existed_before,
         &effective_cwd,
         &result.renames,
+        &std::collections::HashMap::new(),
     ) {
         Ok(session) => session,
         Err(err) => {
@@ -368,6 +369,7 @@ pub fn execute_plan_direct(
                         true,
                         &result.soft_non_text,
                         Some(effective_cwd.as_path()),
+                        &std::collections::HashMap::new(),
                     );
                     if !rb_errors.is_empty() {
                         rollback_ok = false;
@@ -878,6 +880,7 @@ mod tests {
             true,
             &HashSet::new(),
             Some(dir.path()),
+            &HashMap::new(),
         );
         assert!(
             file.exists(),
@@ -914,6 +917,7 @@ mod tests {
             true,
             &HashSet::new(),
             Some(dir.path()),
+            &HashMap::new(),
         );
 
         assert!(
@@ -958,6 +962,7 @@ mod tests {
             true,
             &HashSet::new(),
             Some(dir.path()),
+            &HashMap::new(),
         );
 
         // The deletions loop should restore the original.
@@ -1563,6 +1568,7 @@ mod tests {
             true,
             &HashSet::new(),
             Some(dir.path()),
+            &HashMap::new(),
         );
         assert!(
             file.exists(),
@@ -1593,6 +1599,7 @@ mod tests {
             true,
             &soft,
             Some(dir.path()),
+            &HashMap::new(),
         );
         assert!(
             !file.exists(),
@@ -1616,6 +1623,7 @@ mod tests {
             true,
             &HashSet::new(),
             Some(dir.path()),
+            &HashMap::new(),
         );
         assert!(
             dir.path().is_dir(),

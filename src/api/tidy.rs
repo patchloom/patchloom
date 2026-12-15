@@ -25,7 +25,9 @@ pub struct TidyIndentOptions {
 ///
 /// Normalizes final newlines, line endings, trailing whitespace,
 /// consecutive blank lines, and charset (`Utf8Bom` / `Utf8` / `Keep`;
-/// `Unsupported` is `invalid_input`) according to the policy options.
+/// `Unsupported`, including `utf-16le` and `utf-16be`, is `invalid_input`)
+/// according to the policy options. CLI `tidy` writes those two charsets
+/// back only when the file already has that BOM.
 /// Optionally applies dedent/indent transforms via `indent_opts`.
 ///
 /// `WritePolicyOptions::normalize_eol == None` matches bare CLI `tidy fix`:
@@ -211,6 +213,7 @@ fn tidy_write(
             trim_trailing_whitespace: trim_trailing_whitespace.unwrap_or(false),
             collapse_blanks: collapse_blanks.unwrap_or(false),
             charset: crate::write::CharsetMode::Keep,
+            rejected_charset: None,
         };
         policy.refuse_unsupported_charset()?;
         let mut new_content = crate::write::apply_policy(&original, &policy).into_owned();

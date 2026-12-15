@@ -1237,6 +1237,7 @@ mod integrity {
             true,
             &HashSet::new(),
             Some(dir.path()),
+            &HashMap::new(),
         );
         assert_eq!(
             fs::read_to_string(&f).unwrap(),
@@ -1425,8 +1426,15 @@ mod integrity {
         let existed_before: HashSet<_> = [f1.clone()].into();
 
         let _guard = RestoreFailGuard::engage();
-        let err = crate::tx::commit_changes(&changes, &deletions, &existed_before, dir.path(), &[])
-            .unwrap_err();
+        let err = crate::tx::commit_changes(
+            &changes,
+            &deletions,
+            &existed_before,
+            dir.path(),
+            &[],
+            &HashMap::new(),
+        )
+        .unwrap_err();
 
         assert!(!err.rollback_ok, "restore should be reported as failed");
         let _session = err
@@ -1451,8 +1459,15 @@ mod integrity {
         let deletions = HashSet::new();
         let existed_before: HashSet<_> = [f1.clone()].into();
 
-        let err = crate::tx::commit_changes(&changes, &deletions, &existed_before, dir.path(), &[])
-            .unwrap_err();
+        let err = crate::tx::commit_changes(
+            &changes,
+            &deletions,
+            &existed_before,
+            dir.path(),
+            &[],
+            &HashMap::new(),
+        )
+        .unwrap_err();
         assert!(err.rollback_ok, "rollback should succeed");
         assert!(
             err.backup_session.is_some(),

@@ -164,23 +164,25 @@ pub(crate) fn is_loopback_http_bind_host(host: &str) -> bool {
     }
 }
 
-/// Refuse unauthenticated Streamable HTTP on a non-loopback bind.
+/// Refuse Streamable HTTP on a non-loopback bind when no bearer token is set.
 ///
-/// Streamable HTTP has no token. Binding `0.0.0.0` or another non-loopback
-/// address requires an explicit `--allow-unauthenticated` opt-in.
+/// `--allow-unauthenticated` or a non-empty bearer token opts in. TLS is not
+/// authentication. Loopback (`127.0.0.1`, `::1`, `localhost`) starts with no token.
 #[cfg(feature = "mcp-http")]
 pub(crate) fn check_unauthenticated_http_bind(
     host: &str,
     allow_unauthenticated: bool,
+    bearer_token: Option<&str>,
 ) -> Result<(), crate::exit::InvalidInputError> {
-    if allow_unauthenticated || is_loopback_http_bind_host(host) {
+    let has_bearer = bearer_token.is_some_and(|token| !token.trim().is_empty());
+    if allow_unauthenticated || has_bearer || is_loopback_http_bind_host(host) {
         return Ok(());
     }
     Err(crate::exit::InvalidInputError {
         msg: format!(
             "refusing unauthenticated HTTP bind on non-loopback address '{host}'. \
              Streamable HTTP has no authentication. Bind 127.0.0.1, ::1, or localhost, \
-             or pass --allow-unauthenticated to opt in."
+             pass --bearer-token, or pass --allow-unauthenticated to opt in."
         ),
     })
 }
@@ -298,34 +300,32 @@ pub(crate) struct McpHttpListen<'a> {
     pub allowed_hosts: &'a [String],
 }
 
-/// Run the MCP server over Streamable HTTP (optionally with TLS).
 #[cfg(feature = "mcp-http")]
-pub(crate) fn run_mcp_http_server(
-    global: &GlobalFlags,
+pub(crate) use super::http_auth::resolve_bearer_token;
+
+/// Router shared by plain HTTP and rustls. The bearer layer, when configured,
+/// is applied after `nest_service`.
+#[cfg(feature = "mcp-http")]
+pub(crate) fn assemble_mcp_http_router(
+    cwd: std::path::PathBuf,
     log: Option<String>,
-    listen: McpHttpListen<'_>,
-) -> anyhow::Result<u8> {
+    shutdown: tokio_util::sync::CancellationToken,
+    bind_host: &str,
+    extra_hosts: &[String],
+    bearer_token: Option<&str>,
+) -> axum::Router {
     use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
     use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
-    use tokio_util::sync::CancellationToken;
-
-    check_unauthenticated_http_bind(listen.host, listen.allow_unauthenticated)
-        .map_err(anyhow::Error::new)?;
-
-    let cwd = global.resolve_cwd()?;
-    let ct = CancellationToken::new();
 
     let config = StreamableHttpServerConfig::default()
-        .with_cancellation_token(ct.child_token())
-        .with_allowed_hosts(http_allowed_hosts(listen.host, listen.allowed_hosts));
-
-    let log_path = log;
+        .with_cancellation_token(shutdown)
+        .with_allowed_hosts(http_allowed_hosts(bind_host, extra_hosts));
     let io_gate = std::sync::Arc::new(std::sync::RwLock::new(()));
     let service = StreamableHttpService::new(
         move || {
             PatchloomService::new_sharing_gate(
                 cwd.clone(),
-                log_path.clone(),
+                log.clone(),
                 std::sync::Arc::clone(&io_gate),
             )
             .map_err(std::io::Error::other)
@@ -333,8 +333,43 @@ pub(crate) fn run_mcp_http_server(
         std::sync::Arc::new(LocalSessionManager::default()),
         config,
     );
-
     let app = axum::Router::new().nest_service("/mcp", service);
+    super::http_auth::apply_bearer_layer(app, bearer_token)
+}
+
+/// Run the MCP server over Streamable HTTP (optionally with TLS).
+#[cfg(feature = "mcp-http")]
+pub(crate) fn run_mcp_http_server(
+    global: &GlobalFlags,
+    log: Option<String>,
+    listen: McpHttpListen<'_>,
+    bearer_token: Option<String>,
+) -> anyhow::Result<u8> {
+    use tokio_util::sync::CancellationToken;
+
+    let bearer_token = match bearer_token {
+        Some(raw) => {
+            Some(super::http_auth::normalize_bearer_token(raw).map_err(anyhow::Error::new)?)
+        }
+        None => None,
+    };
+    check_unauthenticated_http_bind(
+        listen.host,
+        listen.allow_unauthenticated,
+        bearer_token.as_deref(),
+    )
+    .map_err(anyhow::Error::new)?;
+
+    let cwd = global.resolve_cwd()?;
+    let ct = CancellationToken::new();
+    let app = assemble_mcp_http_router(
+        cwd,
+        log,
+        ct.child_token(),
+        listen.host,
+        listen.allowed_hosts,
+        bearer_token.as_deref(),
+    );
     let addr = parse_http_bind_addr(listen.host, listen.port).map_err(anyhow::Error::new)?;
     let show_banner = !global.quiet && !global.json && !global.jsonl;
 
@@ -517,8 +552,8 @@ mod bind_host_tests {
     fn run_mcp_http_server_does_not_disable_allowed_hosts() {
         let src = include_str!("transport.rs");
         let start = src
-            .find("pub(crate) fn run_mcp_http_server")
-            .expect("run_mcp_http_server");
+            .find("pub(crate) fn assemble_mcp_http_router")
+            .expect("assemble_mcp_http_router");
         let rest = &src[start..];
         let end = rest
             .find("pub(crate) fn run_mcp_server")
@@ -539,6 +574,16 @@ mod bind_host_tests {
         assert!(
             body.contains("bind_listen_error"),
             "HTTP and HTTPS listen failures must use bind_listen_error"
+        );
+        assert!(
+            body.contains("apply_bearer_layer"),
+            "the shared router must apply the bearer layer after nest_service"
+        );
+        let nest = body.find("nest_service").expect("nest_service");
+        let layer = body.find("apply_bearer_layer").expect("apply_bearer_layer");
+        assert!(
+            nest < layer,
+            "bearer layer must be added after nest_service"
         );
     }
 
@@ -633,7 +678,7 @@ mod bind_host_tests {
 
     #[test]
     fn non_loopback_refused_without_allow_flag() {
-        let err = check_unauthenticated_http_bind("0.0.0.0", false).unwrap_err();
+        let err = check_unauthenticated_http_bind("0.0.0.0", false, None).unwrap_err();
         assert!(
             err.msg.contains("no authentication"),
             "message must say HTTP has no auth: {}",
@@ -653,14 +698,27 @@ mod bind_host_tests {
 
     #[test]
     fn loopback_ok_without_allow_flag() {
-        check_unauthenticated_http_bind("127.0.0.1", false).unwrap();
-        check_unauthenticated_http_bind("localhost", false).unwrap();
-        check_unauthenticated_http_bind("::1", false).unwrap();
+        check_unauthenticated_http_bind("127.0.0.1", false, None).unwrap();
+        check_unauthenticated_http_bind("localhost", false, None).unwrap();
+        check_unauthenticated_http_bind("::1", false, None).unwrap();
     }
 
     #[test]
     fn non_loopback_ok_with_allow_flag() {
-        check_unauthenticated_http_bind("0.0.0.0", true).unwrap();
-        check_unauthenticated_http_bind("192.168.0.10", true).unwrap();
+        check_unauthenticated_http_bind("0.0.0.0", true, None).unwrap();
+        check_unauthenticated_http_bind("192.168.0.10", true, None).unwrap();
+    }
+
+    #[test]
+    fn non_loopback_ok_with_bearer_token() {
+        check_unauthenticated_http_bind("0.0.0.0", false, Some("tok")).unwrap();
+        check_unauthenticated_http_bind("192.168.0.10", false, Some("tok")).unwrap();
+    }
+
+    #[test]
+    fn whitespace_bearer_does_not_authorize_non_loopback() {
+        let err = check_unauthenticated_http_bind("0.0.0.0", false, Some("   ")).unwrap_err();
+        assert!(err.msg.contains("--bearer-token"), "{}", err.msg);
+        assert!(err.msg.contains("--allow-unauthenticated"), "{}", err.msg);
     }
 }

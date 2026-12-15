@@ -8,8 +8,9 @@ use crate::selector::{get_nested, item_matches_predicate};
 /// result may contain more than one entry.
 ///
 /// Comparison type mismatches (a present non-numeric field vs `>` / `>=` /
-/// `<` / `<=`) are treated as no match. Use [`eval_result`] when the
-/// caller must surface those as `invalid_input`.
+/// `<` / `<=`, or a present non-string field vs a regex predicate) are
+/// treated as no match. Use [`eval_result`] when the caller must surface
+/// those as `invalid_input`.
 pub fn eval<'a>(value: &'a serde_json::Value, selector: &Selector) -> Vec<&'a serde_json::Value> {
     eval_result(value, selector).unwrap_or_default()
 }
@@ -56,7 +57,7 @@ pub fn eval_result<'a>(
                     value: pred_val,
                 } => {
                     for item in predicate_candidates(val, key) {
-                        if item_matches_predicate(item, key, *op, pred_val)? {
+                        if item_matches_predicate(item, key, op.clone(), pred_val)? {
                             next.push(item);
                         }
                     }
@@ -395,6 +396,31 @@ mod tests {
         let results = eval(&data, &sel);
         assert_eq!(results.len(), 1);
         assert_eq!(results[0]["name"], json!("b"));
+    }
+
+    #[test]
+    fn eval_regex_missing_field_does_not_match() {
+        let data = json!({
+            "deps": [{"version": "1"}, {"name": "other", "version": "2"}]
+        });
+        let sel = parse(r"deps[name=/^@scope\//]").unwrap();
+        let results = eval_result(&data, &sel).unwrap();
+        assert!(
+            results.is_empty(),
+            "missing name is not a regex match: {results:?}"
+        );
+    }
+
+    #[test]
+    fn eval_regex_non_string_field_is_invalid_input() {
+        let data = json!({"deps": [{"name": 1, "version": "1"}]});
+        let sel = parse("deps[name=/1/]").unwrap();
+        let err = eval_result(&data, &sel).unwrap_err();
+        assert!(
+            err.msg.contains("string"),
+            "present non-string must be invalid_input, got: {}",
+            err.msg
+        );
     }
 
     #[test]

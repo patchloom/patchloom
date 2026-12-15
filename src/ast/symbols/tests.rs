@@ -1199,6 +1199,55 @@ fn extract_symbols_from_file_or_timeout_invalid_utf8_is_empty() {
 }
 
 #[test]
+fn ast_list_html_script_and_css_rule() {
+    let html = "<html><script>var x = 1;</script></html>\n";
+    let html_lang = Language::from_path(std::path::Path::new("page.html"));
+    let html_symbols = extract_symbols(html, html_lang);
+    let html_names: Vec<&str> = html_symbols.iter().map(|s| s.name.as_str()).collect();
+    assert!(
+        html_names.contains(&"script"),
+        "html lang={html_lang} symbols={html_names:?}"
+    );
+    assert_eq!(Language::from_extension("html"), html_lang);
+    assert_eq!(Language::from_extension("htm"), html_lang);
+    assert_ne!(html_lang, Language::Unknown);
+    assert!(crate::ast::parse_lang_hint("html").is_ok());
+
+    let css = ".button { color: red; }\n.button-icon { color: blue; }\n";
+    let css_lang = Language::from_path(std::path::Path::new("app.css"));
+    assert_ne!(css_lang, Language::Unknown);
+    assert!(crate::ast::parse_lang_hint("css").is_ok());
+    let css_symbols = extract_symbols(css, css_lang);
+    let css_names: Vec<&str> = css_symbols.iter().map(|s| s.name.as_str()).collect();
+    assert!(
+        css_names.iter().any(|n| *n == "button" || *n == ".button"),
+        "css rule must be listed, lang={css_lang} symbols={css_names:?}"
+    );
+
+    let renamed = crate::ast::rename::rename_in_source(css, ".button", ".btn", css_lang)
+        .expect("css grammar");
+    assert_eq!(
+        renamed.content,
+        ".btn { color: red; }\n.button-icon { color: blue; }\n"
+    );
+    let bare =
+        crate::ast::rename::rename_in_source(css, "button", "btn", css_lang).expect("css grammar");
+    assert_eq!(
+        bare.content, ".btn { color: red; }\n.button-icon { color: blue; }\n",
+        "bare class rename must not create .btn-icon"
+    );
+
+    assert_eq!(Language::from_extension("md"), Language::Markdown);
+    assert_eq!(
+        Language::from_path(std::path::Path::new("Dockerfile")),
+        Language::Dockerfile
+    );
+    assert_eq!(Language::from_extension("json"), Language::Json);
+    assert_eq!(Language::from_extension("yaml"), Language::Yaml);
+    assert_eq!(Language::from_extension("toml"), Language::Toml);
+}
+
+#[test]
 fn extract_symbols_from_file_or_timeout_deadline_is_parse_timeout() {
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("deep.rs");

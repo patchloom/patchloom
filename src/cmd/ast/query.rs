@@ -76,7 +76,7 @@ pub(super) fn run_list(args: ListArgs, global: &GlobalFlags) -> anyhow::Result<u
                 "Unsupported language: {} (detected from {}). \
                  Supported: Rust, Python, TypeScript, JavaScript, Go, Java, \
                  C#, Ruby, PHP, Swift, Kotlin, C, C++, HCL, XML, Protobuf, \
-                 TOML, YAML, JSON, Shell.",
+                 TOML, YAML, JSON, Shell, HTML, CSS.",
                 lang, args.path,
             );
             // invalid_input: not an empty symbol set (agents must not widen search).
@@ -218,7 +218,7 @@ pub(super) fn run_read(args: ReadArgs, global: &GlobalFlags) -> anyhow::Result<u
             "Unsupported language: {} (detected from {}). \
              Supported: Rust, Python, TypeScript, JavaScript, Go, Java, \
              C#, Ruby, PHP, Swift, Kotlin, C, C++, HCL, XML, Protobuf, \
-             TOML, YAML, JSON, Shell.",
+             TOML, YAML, JSON, Shell, HTML, CSS.",
             lang, args.path,
         );
         global.emit_error_json_kind(Some("invalid_input"), &msg)?;
@@ -330,7 +330,7 @@ pub(super) fn run_validate(args: ValidateArgs, global: &GlobalFlags) -> anyhow::
                 "Unsupported language: {} (detected from {}). \
                  Supported: Rust, Python, TypeScript, JavaScript, Go, Java, \
                  C#, Ruby, PHP, Swift, Kotlin, C, C++, HCL, XML, Protobuf, \
-                 TOML, YAML, JSON, Shell.",
+                 TOML, YAML, JSON, Shell, HTML, CSS.",
                 lang, args.path,
             );
             // invalid_input: not an empty symbol set (agents must not widen search).

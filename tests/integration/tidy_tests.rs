@@ -1374,7 +1374,7 @@ fn test_tidy_fix_empty_utf8_bom_and_final_newline() {
 }
 
 #[test]
-fn test_tidy_check_utf16le_walk_is_invalid_input() {
+fn test_tidy_check_utf16le_walk_keeps_clean_bom_file() {
     let dir = TempDir::new().unwrap();
     fs::write(
         dir.path().join(".editorconfig"),
@@ -1395,6 +1395,41 @@ fn test_tidy_check_utf16le_walk_is_invalid_input() {
         .unwrap();
     assert_eq!(
         out.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let got = fs::read(dir.path().join("x.txt")).unwrap();
+    assert_eq!(got, [0xff, 0xfe, 0x68, 0x00, 0x69, 0x00, 0x0a, 0x00]);
+}
+
+#[test]
+fn test_tidy_fix_utf32_names_token() {
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join(".editorconfig"),
+        "root = true\n\n[*]\ncharset = utf-32\n",
+    )
+    .unwrap();
+    let file = dir.path().join("x.txt");
+    fs::write(&file, b"hello\n").unwrap();
+
+    let out = Command::cargo_bin("patchloom")
+        .unwrap()
+        .current_dir(dir.path())
+        .args([
+            "--json",
+            "tidy",
+            "fix",
+            "x.txt",
+            "--respect-editorconfig",
+            "--apply",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
         Some(1),
         "stdout={} stderr={}",
         String::from_utf8_lossy(&out.stdout),
@@ -1402,4 +1437,69 @@ fn test_tidy_check_utf16le_walk_is_invalid_input() {
     );
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["error_kind"], "invalid_input", "{v}");
+    let msg = v["error"].as_str().unwrap_or("");
+    assert!(msg.contains("utf-32"), "error should name charset: {v}");
+    assert_eq!(fs::read(&file).unwrap(), b"hello\n");
+}
+
+#[test]
+fn test_tidy_check_walk_utf16le_lone_surrogate() {
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join(".editorconfig"),
+        "root = true\n\n[*.txt]\ncharset = utf-16le\n",
+    )
+    .unwrap();
+    let file = dir.path().join("x.txt");
+    let original = [0xff, 0xfe, 0x00, 0xd8];
+    fs::write(&file, original).unwrap();
+
+    let out = Command::cargo_bin("patchloom")
+        .unwrap()
+        .current_dir(dir.path())
+        .args(["--json", "tidy", "check", ".", "--respect-editorconfig"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["error_kind"], "invalid_encoding", "{v}");
+    assert_ne!(v["error_kind"], "binary", "{v}");
+    assert_eq!(fs::read(&file).unwrap(), original);
+}
+
+#[test]
+fn test_tidy_check_walk_utf32_is_not_clean() {
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join(".editorconfig"),
+        "root = true\n\n[*]\ncharset = utf-32\n",
+    )
+    .unwrap();
+    let file = dir.path().join("x.txt");
+    fs::write(&file, b"hello\n").unwrap();
+
+    let out = Command::cargo_bin("patchloom")
+        .unwrap()
+        .current_dir(dir.path())
+        .args(["--json", "tidy", "check", ".", "--respect-editorconfig"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["error_kind"], "invalid_input", "{v}");
+    assert!(v["error"].as_str().unwrap_or("").contains("utf-32"), "{v}");
+    assert_ne!(v["ok"], true, "must not report the walk clean: {v}");
+    assert_eq!(fs::read(&file).unwrap(), b"hello\n");
 }

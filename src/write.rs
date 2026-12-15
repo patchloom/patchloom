@@ -71,8 +71,11 @@ pub enum EolMode {
 
 /// EditorConfig `charset` handling for text writes.
 ///
-/// Patchloom is a UTF-8 text tool. `utf-8` / `latin1` never insert a BOM;
-/// `utf-8-bom` ensures a leading U+FEFF. UTF-16 variants are refused.
+/// Text writes are UTF-8. `utf-8` / `latin1` never insert a BOM;
+/// `utf-8-bom` ensures a leading U+FEFF. `utf-16le` and `utf-16be` stay
+/// [`CharsetMode::Unsupported`] for create and replace. `tidy` decodes a
+/// file that already has that BOM, edits the text, and writes the same
+/// encoding back.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CharsetMode {
     /// Leave any existing BOM (or lack of one) unchanged.
@@ -82,8 +85,61 @@ pub enum CharsetMode {
     Utf8,
     /// UTF-8 with BOM: ensure a leading U+FEFF.
     Utf8Bom,
-    /// EditorConfig charset this process cannot apply (`utf-16le`, `utf-16be`).
+    /// EditorConfig charset this process cannot apply (`utf-16le`, `utf-16be`,
+    /// or any other token that is not `utf-8` / `utf-8-bom` / `latin1`).
     Unsupported(&'static str),
+}
+
+/// UTF-16 endian selected after a matching BOM was decoded.
+///
+/// Not a plan schema field. Commit and rollback receive a path map of this
+/// type. Callers that did not decode a BOM leave the map empty and write UTF-8.
+/// Only `cli` tidy constructs a value. The `files` embedder build still
+/// names the type on the commit signature, so this build allows the unused
+/// variants.
+#[cfg_attr(not(feature = "cli"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Utf16Endian {
+    Le,
+    Be,
+}
+
+#[cfg_attr(not(feature = "cli"), allow(dead_code))]
+impl Utf16Endian {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Le => "utf-16le",
+            Self::Be => "utf-16be",
+        }
+    }
+
+    pub(crate) fn from_mode(mode: CharsetMode) -> Option<Self> {
+        match mode {
+            CharsetMode::Unsupported("utf-16le") => Some(Self::Le),
+            CharsetMode::Unsupported("utf-16be") => Some(Self::Be),
+            _ => None,
+        }
+    }
+
+    fn bom(self) -> [u8; 2] {
+        match self {
+            Self::Le => [0xFF, 0xFE],
+            Self::Be => [0xFE, 0xFF],
+        }
+    }
+}
+
+/// EditorConfig charset after `unset` is filtered out.
+#[cfg(feature = "cli")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum EditorconfigCharset {
+    Mode(CharsetMode),
+    /// Token that is not a known charset and is not `unset`.
+    Rejected(String),
+}
+
+pub(crate) fn unsupported_charset_message(name: &str) -> String {
+    format!("editorconfig charset '{name}' is not supported; use utf-8 or utf-8-bom")
 }
 
 /// Controls which transformations are applied before writing a file.
@@ -98,13 +154,17 @@ pub struct WritePolicy {
     pub trim_trailing_whitespace: bool,
     pub collapse_blanks: bool,
     pub charset: CharsetMode,
+    /// Rejected EditorConfig charset token (`utf-32`, and anything else that
+    /// is not unset). `None` when `charset` is the decision.
+    pub(crate) rejected_charset: Option<String>,
 }
 
 impl WritePolicy {
     /// Returns `true` when no transformations are configured, meaning content
     /// can be written (or moved) byte-for-byte without interpretation.
     pub fn is_noop(&self) -> bool {
-        !self.ensure_final_newline
+        self.rejected_charset.is_none()
+            && !self.ensure_final_newline
             && matches!(self.normalize_eol, EolMode::Keep)
             && !self.trim_trailing_whitespace
             && !self.collapse_blanks
@@ -121,11 +181,13 @@ impl WritePolicy {
 
     /// Fail closed when EditorConfig asks for a charset we cannot write.
     pub fn refuse_unsupported_charset(&self) -> anyhow::Result<()> {
-        if let Some(name) = self.unsupported_charset() {
+        let name = self
+            .rejected_charset
+            .as_deref()
+            .or(self.unsupported_charset());
+        if let Some(name) = name {
             return Err(crate::exit::InvalidInputError {
-                msg: format!(
-                    "editorconfig charset '{name}' is not supported; use utf-8 or utf-8-bom"
-                ),
+                msg: unsupported_charset_message(name),
             }
             .into());
         }
@@ -165,6 +227,7 @@ impl Default for WritePolicy {
             trim_trailing_whitespace: false,
             collapse_blanks: false,
             charset: CharsetMode::Keep,
+            rejected_charset: None,
         }
     }
 }
@@ -786,7 +849,7 @@ pub fn policy_from_flags(
         false
     };
 
-    let (efn, eol, ttw, charset) = if respect_ec {
+    let (efn, eol, ttw, charset, rejected_charset) = if respect_ec {
         #[cfg(feature = "cli")]
         if let Some(p) = file_path {
             #[allow(unused_variables)]
@@ -822,20 +885,23 @@ pub fn policy_from_flags(
                     new_ttw = true;
                 }
 
-                let charset = charset_from_editorconfig_props(&props);
-                (new_efn, new_eol, new_ttw, charset)
+                let (charset, rejected_charset) = match charset_from_editorconfig_props(&props) {
+                    EditorconfigCharset::Mode(mode) => (mode, None),
+                    EditorconfigCharset::Rejected(token) => (CharsetMode::Keep, Some(token)),
+                };
+                (new_efn, new_eol, new_ttw, charset, rejected_charset)
             } else {
-                (efn, eol, ttw, CharsetMode::Keep)
+                (efn, eol, ttw, CharsetMode::Keep, None)
             }
         } else {
-            (efn, eol, ttw, CharsetMode::Keep)
+            (efn, eol, ttw, CharsetMode::Keep, None)
         }
         #[cfg(not(feature = "cli"))]
         {
-            (efn, eol, ttw, CharsetMode::Keep)
+            (efn, eol, ttw, CharsetMode::Keep, None)
         }
     } else {
-        (efn, eol, ttw, CharsetMode::Keep)
+        (efn, eol, ttw, CharsetMode::Keep, None)
     };
 
     WritePolicy {
@@ -844,19 +910,105 @@ pub fn policy_from_flags(
         trim_trailing_whitespace: ttw,
         collapse_blanks: global.collapse_blanks,
         charset,
+        rejected_charset,
     }
 }
 
 #[cfg(feature = "cli")]
-pub(crate) fn charset_from_editorconfig_props(props: &ec4rs::Properties) -> CharsetMode {
-    match props.get::<ec4rs::property::Charset>() {
+pub(crate) fn charset_from_editorconfig_props(props: &ec4rs::Properties) -> EditorconfigCharset {
+    let raw = props.get_raw::<ec4rs::property::Charset>().filter_unset();
+    if raw.is_unset() {
+        return EditorconfigCharset::Mode(CharsetMode::Keep);
+    }
+    match raw.parse::<ec4rs::property::Charset>() {
         Ok(ec4rs::property::Charset::Utf8) | Ok(ec4rs::property::Charset::Latin1) => {
-            CharsetMode::Utf8
+            EditorconfigCharset::Mode(CharsetMode::Utf8)
         }
-        Ok(ec4rs::property::Charset::Utf8Bom) => CharsetMode::Utf8Bom,
-        Ok(ec4rs::property::Charset::Utf16Le) => CharsetMode::Unsupported("utf-16le"),
-        Ok(ec4rs::property::Charset::Utf16Be) => CharsetMode::Unsupported("utf-16be"),
-        Err(_) => CharsetMode::Keep,
+        Ok(ec4rs::property::Charset::Utf8Bom) => EditorconfigCharset::Mode(CharsetMode::Utf8Bom),
+        Ok(ec4rs::property::Charset::Utf16Le) => {
+            EditorconfigCharset::Mode(CharsetMode::Unsupported("utf-16le"))
+        }
+        Ok(ec4rs::property::Charset::Utf16Be) => {
+            EditorconfigCharset::Mode(CharsetMode::Unsupported("utf-16be"))
+        }
+        Err(_) => EditorconfigCharset::Rejected(raw.into_str().to_string()),
+    }
+}
+
+enum Utf16DecodeError {
+    NoBom,
+    Invalid,
+}
+
+fn decode_utf16_bytes(bytes: &[u8], endian: Utf16Endian) -> Result<String, Utf16DecodeError> {
+    let bom = endian.bom();
+    if bytes.len() < 2 || bytes[0] != bom[0] || bytes[1] != bom[1] {
+        return Err(Utf16DecodeError::NoBom);
+    }
+    let rest = &bytes[2..];
+    if !rest.len().is_multiple_of(2) {
+        return Err(Utf16DecodeError::Invalid);
+    }
+    let mut units = Vec::with_capacity(rest.len() / 2);
+    for chunk in rest.as_chunks::<2>().0 {
+        let unit = match endian {
+            Utf16Endian::Le => u16::from_le_bytes(*chunk),
+            Utf16Endian::Be => u16::from_be_bytes(*chunk),
+        };
+        units.push(unit);
+    }
+    String::from_utf16(&units).map_err(|_| Utf16DecodeError::Invalid)
+}
+
+pub(crate) fn decode_utf16_file(path: &Path, endian: Utf16Endian) -> anyhow::Result<String> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let msg = format!("failed to read {}: {err}", path.display());
+            return Err(anyhow::Error::new(err).context(msg));
+        }
+        Err(err) => {
+            return Err(crate::exit::InvalidInputError {
+                msg: format!("failed to read {}: {err}", path.display()),
+            }
+            .into());
+        }
+    };
+    match decode_utf16_bytes(&bytes, endian) {
+        Ok(text) => Ok(text),
+        Err(Utf16DecodeError::NoBom) => Err(crate::exit::InvalidInputError {
+            msg: unsupported_charset_message(endian.name()),
+        }
+        .into()),
+        Err(Utf16DecodeError::Invalid) => Err(crate::exit::InvalidEncodingError {
+            msg: format!("target is not valid UTF-16 text: {}", path.display()),
+        }
+        .into()),
+    }
+}
+
+pub(crate) fn encode_utf16_with_bom(text: &str, endian: Utf16Endian) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + text.len() * 2);
+    out.extend_from_slice(&endian.bom());
+    for unit in text.encode_utf16() {
+        match endian {
+            Utf16Endian::Le => out.extend_from_slice(&unit.to_le_bytes()),
+            Utf16Endian::Be => out.extend_from_slice(&unit.to_be_bytes()),
+        }
+    }
+    out
+}
+
+fn dest_has_utf16_bom(path: &Path, endian: Utf16Endian) -> bool {
+    use std::io::Read;
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => return false,
+    };
+    let mut buf = [0u8; 2];
+    match file.read(&mut buf) {
+        Ok(2) => buf == endian.bom(),
+        _ => false,
     }
 }
 
@@ -873,6 +1025,21 @@ pub(crate) fn atomic_create_new(
     content: &str,
     policy: &WritePolicy,
 ) -> anyhow::Result<()> {
+    atomic_create_new_utf16(path, content, policy, None)
+}
+
+pub(crate) fn atomic_create_new_utf16(
+    path: &Path,
+    content: &str,
+    policy: &WritePolicy,
+    utf16: Option<Utf16Endian>,
+) -> anyhow::Result<()> {
+    if let Some(endian) = utf16 {
+        return Err(crate::exit::InvalidInputError {
+            msg: unsupported_charset_message(endian.name()),
+        }
+        .into());
+    }
     policy.refuse_unsupported_charset()?;
     let final_content = apply_policy(content, policy);
 
@@ -933,6 +1100,28 @@ pub(crate) fn atomic_create_new(
 /// Symlinks are resolved first (#1230); the
 /// hardlink rule applies to the resolved path.
 pub(crate) fn atomic_write(path: &Path, content: &str, policy: &WritePolicy) -> anyhow::Result<()> {
+    atomic_write_utf16(path, content, policy, None)
+}
+
+/// Write `content` after `policy`. When `utf16` is set, encode only if `path`
+/// already starts with that BOM. Otherwise `invalid_input` and no UTF-8 write.
+pub(crate) fn atomic_write_utf16(
+    path: &Path,
+    content: &str,
+    policy: &WritePolicy,
+    utf16: Option<Utf16Endian>,
+) -> anyhow::Result<()> {
+    if let Some(endian) = utf16 {
+        if !dest_has_utf16_bom(path, endian) {
+            return Err(crate::exit::InvalidInputError {
+                msg: unsupported_charset_message(endian.name()),
+            }
+            .into());
+        }
+        let final_content = apply_policy(content, policy);
+        let bytes = encode_utf16_with_bom(&final_content, endian);
+        return atomic_write_bytes(path, &bytes);
+    }
     policy.refuse_unsupported_charset()?;
     let final_content = apply_policy(content, policy);
     atomic_write_bytes(path, final_content.as_bytes())

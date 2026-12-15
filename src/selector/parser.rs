@@ -1,13 +1,17 @@
+//! size-waiver: selector predicate grammar #2835
+
 /// A selector is a sequence of segments that navigate through a JSON value tree.
 pub type Selector = Vec<Segment>;
 
 /// Comparison operator inside a [`Segment::Predicate`].
 ///
 /// Equality (`Eq`) is the default and matches historical `key=value`.
-/// Numeric compares require a finite operand at parse time. Regex is not
-/// supported. `[!key]` is [`PredicateOp::Not`]. `[!key=value]` is
-/// [`PredicateOp::Ne`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Numeric compares require a finite operand at parse time.
+/// `[key=/pattern/]` is [`PredicateOp::Regex`] (unanchored Rust regex).
+/// `[!key]` is [`PredicateOp::Not`]. `[!key=value]` is [`PredicateOp::Ne`].
+/// `[!key=/pattern/]` is rejected. `[key!=/pattern/]` stays literal not-equal.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum PredicateOp {
     /// `key=value` (default).
     #[default]
@@ -24,11 +28,13 @@ pub enum PredicateOp {
     Le,
     /// `[!key]`: field is absent, JSON `false`, or `null`.
     Not,
+    /// `[key=/pattern/]`. Stores the pattern inside the slashes (`\/` is a literal `/`).
+    Regex(String),
 }
 
 impl PredicateOp {
     /// True for `>`, `>=`, `<`, and `<=`.
-    pub fn is_numeric_compare(self) -> bool {
+    pub fn is_numeric_compare(&self) -> bool {
         matches!(self, Self::Gt | Self::Ge | Self::Lt | Self::Le)
     }
 }
@@ -89,7 +95,10 @@ fn parse_bracket_content(content: &str) -> Result<Segment, String> {
 /// Shared with `doc delete-where` so `!=` `>=` `<=` `>` `<` match the
 /// selector grammar (#2483). A leading `!` is peeled first: `!key=value`
 /// is [`PredicateOp::Ne`]; `!` plus `>` / `>=` / `<` / `<=` is rejected
-/// with a hint to `[key!=value]` (#2520).
+/// with a hint to `[key!=value]` (#2520). An `=` value wrapped in `/`
+/// (final slash not escaped) is [`PredicateOp::Regex`]. `[!key=/pattern/]`
+/// is rejected. A pattern that does not compile, including `//`, is an
+/// error here, before any write.
 pub fn split_predicate(content: &str) -> Result<Option<(String, PredicateOp, String)>, String> {
     let (body, bang) = match content.strip_prefix('!') {
         Some(rest) if !rest.starts_with('=') => (rest, true),
@@ -98,23 +107,38 @@ pub fn split_predicate(content: &str) -> Result<Option<(String, PredicateOp, Str
     let Some((key_end, op, value_start)) = find_predicate_op(body) else {
         return Ok(None);
     };
-    let op = if bang {
-        if op == PredicateOp::Eq {
-            PredicateOp::Ne
-        } else {
-            return Err(format!(
-                "'!' cannot combine with {op}; use [key!=value] instead of [{content}]"
-            ));
-        }
-    } else {
-        op
-    };
     let key = &body[..key_end];
-    let mut value = body[value_start..].to_string();
+    let raw_value = &body[value_start..];
     if key.is_empty() {
         return Err("empty predicate key".to_string());
     }
-    reject_question_prefix(key, &value, content)?;
+    reject_question_prefix(key, raw_value, content)?;
+    if bang && op != PredicateOp::Eq {
+        return Err(format!(
+            "'!' cannot combine with {op}; use [key!=value] instead of [{content}]"
+        ));
+    }
+    if op == PredicateOp::Eq
+        && let Some(inner) = regex_predicate_inner(raw_value)
+    {
+        if bang {
+            return Err(format!(
+                "negated regex predicates are not supported: [{content}]"
+            ));
+        }
+        if inner.is_empty() {
+            return Err("regex predicate pattern must not be empty".to_string());
+        }
+        compile_regex_predicate(inner)?;
+        let inner = inner.to_string();
+        return Ok(Some((
+            key.to_string(),
+            PredicateOp::Regex(inner.clone()),
+            inner,
+        )));
+    }
+    let op = if bang { PredicateOp::Ne } else { op };
+    let mut value = raw_value.to_string();
     if op.is_numeric_compare() {
         let trimmed = value.trim();
         if !trimmed.parse::<f64>().is_ok_and(f64::is_finite) {
@@ -125,6 +149,67 @@ pub fn split_predicate(content: &str) -> Result<Option<(String, PredicateOp, Str
         value = trimmed.to_string();
     }
     Ok(Some((key.to_string(), op, value)))
+}
+
+/// Inner pattern when `value` is `/.../` and the closing slash is not escaped.
+///
+/// A single `/`, `/usr/bin` (no trailing slash), and `/usr/bin\/` stay
+/// equality. `[path=/usr/bin/]` is a regex. That equality break is accepted.
+fn regex_predicate_inner(value: &str) -> Option<&str> {
+    let bytes = value.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'/' || bytes[bytes.len() - 1] != b'/' {
+        return None;
+    }
+    let mut slashes = 0usize;
+    let mut i = bytes.len() - 1;
+    while i > 0 && bytes[i - 1] == b'\\' {
+        slashes += 1;
+        i -= 1;
+    }
+    if slashes % 2 == 1 {
+        return None;
+    }
+    Some(&value[1..value.len() - 1])
+}
+
+/// `\/` becomes `/` in the regex source. An odd run of backslashes escapes
+/// the slash; `\\/` stays a literal backslash plus `/`. The regex crate
+/// rejects `\/`, so this runs before [`crate::bounded_regex_builder`].
+pub(crate) fn regex_source_from_predicate(inner: &str) -> String {
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        let mut n = 1usize;
+        while chars.peek() == Some(&'\\') {
+            chars.next();
+            n += 1;
+        }
+        if chars.peek() == Some(&'/') {
+            chars.next();
+            for _ in 0..(n / 2) {
+                out.push('\\');
+                out.push('\\');
+            }
+            out.push('/');
+        } else {
+            for _ in 0..n {
+                out.push('\\');
+            }
+        }
+    }
+    out
+}
+
+fn compile_regex_predicate(inner: &str) -> Result<(), String> {
+    let source = regex_source_from_predicate(inner);
+    crate::bounded_regex_builder(&source)
+        .build()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 /// First operator in `content`. Two-character forms win at the same index.
@@ -176,15 +261,16 @@ fn reject_question_prefix(key: &str, value: &str, original: &str) -> Result<(), 
 
 impl std::fmt::Display for PredicateOp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Eq => "=",
-            Self::Ne => "!=",
-            Self::Gt => ">",
-            Self::Ge => ">=",
-            Self::Lt => "<",
-            Self::Le => "<=",
-            Self::Not => "!",
-        })
+        match self {
+            Self::Eq => f.write_str("="),
+            Self::Ne => f.write_str("!="),
+            Self::Gt => f.write_str(">"),
+            Self::Ge => f.write_str(">="),
+            Self::Lt => f.write_str("<"),
+            Self::Le => f.write_str("<="),
+            Self::Not => f.write_str("!"),
+            Self::Regex(pattern) => write!(f, "=/{pattern}/"),
+        }
     }
 }
 
@@ -803,6 +889,124 @@ mod tests {
     }
 
     // ── #2525 [!?name] hint ────────────────────────────────────────
+
+    #[test]
+    fn selector_regex_predicate_matches_one_element() {
+        let data = serde_json::json!({
+            "deps": [
+                {"name": "@scope/a", "version": "1"},
+                {"name": "other", "version": "2"}
+            ]
+        });
+        let sel = parse(r"deps[name=/^@scope\//].version").unwrap();
+        let results = crate::selector::eval_result(&data, &sel).unwrap();
+        let expected = serde_json::json!("1");
+        assert_eq!(
+            results,
+            vec![&expected],
+            "only the @scope/a version string matches, got {results:?}"
+        );
+    }
+
+    #[test]
+    fn parse_regex_predicate_stores_inner_pattern() {
+        let sel = parse(r"deps[name=/^@scope\//].version").unwrap();
+        assert_eq!(
+            sel,
+            vec![
+                Segment::Key("deps".into()),
+                pred(
+                    "name",
+                    PredicateOp::Regex(r"^@scope\/".into()),
+                    r"^@scope\/",
+                ),
+                Segment::Key("version".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_broken_regex_predicate_is_invalid_input() {
+        for sel in [r"items[name=/\q/]", "items[name=/(/]", "items[name=//]"] {
+            let err = crate::selector::parse_anyhow(sel).unwrap_err();
+            assert!(
+                err.downcast_ref::<crate::exit::InvalidInputError>()
+                    .is_some(),
+                "broken regex must be invalid_input before eval for {sel}, got {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_slash_values_that_stay_equality() {
+        let cases = [
+            ("items[url=a=b]", "url", "a=b"),
+            ("items[url=a>b]", "url", "a>b"),
+            (
+                "items[url=http://example.com/a]",
+                "url",
+                "http://example.com/a",
+            ),
+            ("items[path=/usr/bin]", "path", "/usr/bin"),
+            (r"items[path=/usr/bin\/]", "path", r"/usr/bin\/"),
+        ];
+        for (sel, key, value) in cases {
+            assert_eq!(
+                parse(sel).unwrap(),
+                vec![
+                    Segment::Key("items".into()),
+                    pred(key, PredicateOp::Eq, value),
+                ],
+                "{sel}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_trailing_slash_path_is_regex() {
+        let sel = parse("items[path=/usr/bin/]").unwrap();
+        assert_eq!(
+            sel,
+            vec![
+                Segment::Key("items".into()),
+                pred("path", PredicateOp::Regex("usr/bin".into()), "usr/bin"),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_bang_regex_is_rejected() {
+        let err = parse("items[!name=/foo/]").unwrap_err();
+        assert!(
+            err.contains("regex"),
+            "expected negated regex rejection, got: {err}"
+        );
+    }
+
+    #[test]
+    fn parse_not_equal_slash_value_stays_literal() {
+        let sel = parse("items[url!=/pattern/]").unwrap();
+        assert_eq!(
+            sel,
+            vec![
+                Segment::Key("items".into()),
+                pred("url", PredicateOp::Ne, "/pattern/"),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_early_bracket_is_following_key_segment() {
+        let sel = parse("items[name=/foo]/").unwrap();
+        assert_eq!(
+            sel,
+            vec![
+                Segment::Key("items".into()),
+                pred("name", PredicateOp::Eq, "/foo"),
+                Segment::Key("/".into()),
+            ]
+        );
+    }
 
     #[test]
     fn parse_bang_question_name_suggests_bang_name() {
