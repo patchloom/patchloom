@@ -11,6 +11,18 @@ present (applied to the GitHub Release body by the host job). Versioned
 sections below are managed by release-please.
 
 
+## [0.39.0](https://github.com/patchloom/patchloom/compare/patchloom-v0.38.0...patchloom-v0.39.0) (2026-12-15)
+
+
+### Features
+
+* add HTML and CSS grammars, regex selectors, UTF-16 tidy, and HTTP bearer ([#2839](https://github.com/patchloom/patchloom/issues/2839)) ([7574a1b](https://github.com/patchloom/patchloom/commit/7574a1b8d2c0b6973478b72ca4515f035f1e05ee))
+
+
+### Bug Fixes
+
+* rename HTML tag names with ast rename ([#2842](https://github.com/patchloom/patchloom/issues/2842)) ([9a76799](https://github.com/patchloom/patchloom/commit/9a767999722a9b71b594ba3bdb1b109c39ec8a71))
+
 ## [0.38.0](https://github.com/patchloom/patchloom/compare/patchloom-v0.37.12...patchloom-v0.38.0) (2026-12-14)
 
 
