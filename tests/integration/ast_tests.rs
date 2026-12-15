@@ -1296,6 +1296,54 @@ fn test_ast_rename_css_class_leaves_longer_class() {
     assert_eq!(fs::read_to_string(&file).unwrap(), expected);
 }
 
+/// HTML tag rename matches `tag_name`, not a word-boundary regex.
+/// CLI and tx plan (no `lang` field) must leave the class and `div-item` alone.
+#[test]
+#[cfg(feature = "ast")]
+fn test_ast_rename_html_tag_leaves_class_and_longer_name() {
+    let html = "<div class=\"div\">x</div><div-item></div-item>\n";
+    let expected = "<section class=\"div\">x</section><div-item></div-item>\n";
+
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("page.html");
+    fs::write(&file, html).unwrap();
+    patchloom_in(dir.path())
+        .args([
+            "ast",
+            "rename",
+            "page.html",
+            "--old",
+            "div",
+            "--new",
+            "section",
+            "--apply",
+        ])
+        .assert()
+        .code(0);
+    assert_eq!(fs::read_to_string(&file).unwrap(), expected);
+
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("page.html");
+    fs::write(&file, html).unwrap();
+    let plan = serde_json::json!({
+        "version": 1,
+        "operations": [{
+            "op": "ast.rename",
+            "path": "page.html",
+            "old": "div",
+            "new": "section"
+        }]
+    });
+    assert!(plan["operations"][0].get("lang").is_none());
+    let plan_file = dir.path().join("plan.json");
+    fs::write(&plan_file, serde_json::to_string(&plan).unwrap()).unwrap();
+    patchloom_in(dir.path())
+        .args(["tx", "plan.json", "--apply"])
+        .assert()
+        .code(0);
+    assert_eq!(fs::read_to_string(&file).unwrap(), expected);
+}
+
 #[test]
 #[cfg(feature = "ast")]
 fn test_ast_rename_identity_json_files_changed_zero() {

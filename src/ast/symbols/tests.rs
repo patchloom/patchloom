@@ -1248,6 +1248,19 @@ fn ast_list_html_script_and_css_rule() {
 }
 
 #[test]
+fn ast_rename_html_tag_leaves_class_and_longer_name() {
+    let html = "<div class=\"div\">x</div><div-item></div-item>\n";
+    let lang = Language::from_path(std::path::Path::new("page.html"));
+    let renamed =
+        crate::ast::rename::rename_in_source(html, "div", "section", lang).expect("html grammar");
+    assert_eq!(
+        renamed.content, "<section class=\"div\">x</section><div-item></div-item>\n",
+        "tag_name div must change, class text and div-item must stay"
+    );
+    assert_eq!(renamed.replacements, 2);
+}
+
+#[test]
 fn extract_symbols_from_file_or_timeout_deadline_is_parse_timeout() {
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("deep.rs");
