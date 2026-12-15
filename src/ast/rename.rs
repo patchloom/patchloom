@@ -221,6 +221,17 @@ fn collect_rename_nodes(
         }
     }
 
+    // HTML tag names are `tag_name` nodes, not `identifier`. Without this,
+    // `ast rename` on `.html` leaves `<div>` unchanged.
+    if lang == Language::Html
+        && node.kind() == "tag_name"
+        && let Ok(text) = node.utf8_text(source.as_bytes())
+        && text == old_name
+    {
+        results.push((node.start_byte(), node.end_byte(), new_name.to_string()));
+        return;
+    }
+
     // Check if this is a matching identifier node
     if IDENTIFIER_KINDS.contains(&node.kind())
         && let Ok(text) = node.utf8_text(source.as_bytes())
