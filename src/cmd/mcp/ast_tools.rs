@@ -562,6 +562,82 @@ pub(super) fn handle_ast_validate(
     }
 }
 
+/// First `search_file` failure seen by a multi-file ast_search walk.
+#[derive(Debug, PartialEq, Eq)]
+enum AstSearchScanFault {
+    ParseTimeout,
+    InvalidParams,
+}
+
+struct AstSearchScanError {
+    kind: AstSearchScanFault,
+    message: String,
+}
+
+fn classify_ast_search_file_error(err: &anyhow::Error) -> AstSearchScanError {
+    if crate::exit::is_parse_timeout(err) {
+        AstSearchScanError {
+            kind: AstSearchScanFault::ParseTimeout,
+            message: crate::exit::agent_error_message(err),
+        }
+    } else if crate::exit::is_parse_error(err) {
+        AstSearchScanError {
+            kind: AstSearchScanFault::InvalidParams,
+            message: crate::exit::agent_error_message(err),
+        }
+    } else {
+        AstSearchScanError {
+            kind: AstSearchScanFault::InvalidParams,
+            message: err.to_string(),
+        }
+    }
+}
+
+fn record_first_ast_search_scan_error(
+    slot: &std::sync::Mutex<Option<AstSearchScanError>>,
+    err: &anyhow::Error,
+) {
+    let mut guard = slot.lock().unwrap_or_else(|poison| poison.into_inner());
+    if guard.is_none() {
+        *guard = Some(classify_ast_search_file_error(err));
+    }
+}
+
+/// A recorded `search_file` error beats matches and beats "No matches found".
+fn multi_file_ast_search_outcome(
+    first_error: Option<&AstSearchScanError>,
+    matches: &[serde_json::Value],
+    unreadable_msg: Option<&str>,
+) -> Result<CallToolResult, McpError> {
+    if let Some(err) = first_error {
+        return match err.kind {
+            AstSearchScanFault::ParseTimeout => {
+                let body = serde_json::json!({
+                    "ok": false,
+                    "applied": false,
+                    "error_kind": "parse_timeout",
+                    "error": err.message,
+                });
+                exit_code_to_result(exit::PARSE_ERROR, &body.to_string(), &err.message)
+            }
+            AstSearchScanFault::InvalidParams => {
+                Err(McpError::invalid_params(err.message.clone(), None))
+            }
+        };
+    }
+    if matches.is_empty()
+        && let Some(msg) = unreadable_msg
+    {
+        return Err(McpError::invalid_params(msg.to_string(), None));
+    }
+    if matches.is_empty() {
+        return no_results("No matches found.");
+    }
+    let json = serde_json::to_string(matches)
+        .map_err(|e| McpError::internal_error(format!("{e}"), None))?;
+    Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
+}
+
 pub(super) fn handle_ast_search(
     svc: &PatchloomService,
     p: AstSearchParams,
@@ -592,8 +668,8 @@ pub(super) fn handle_ast_search(
     struct SearchFileResult {
         entries: Vec<serde_json::Value>,
     }
-    // Pre-validate pattern / S-expression before the walk soft-drops ParseError
-    // into "No matches found".
+    // Pre-validate pattern / S-expression. The walk still records a later
+    // search_file error so a match cannot hide it.
     let precompiled_query = if p.pattern {
         let validation_lang = lang_hint.unwrap_or_else(|| {
             paths
@@ -713,11 +789,18 @@ pub(super) fn handle_ast_search(
         }
     }
 
+    let scan_error: std::sync::Mutex<Option<AstSearchScanError>> = std::sync::Mutex::new(None);
     let par_results: Vec<SearchFileResult> = crate::par_process_files(&paths, None, &[], |path| {
         let lang = lang_hint.unwrap_or_else(|| crate::ast::Language::from_path(path));
         let query_str = search_query_for(path);
         let results =
-            crate::ast::search::search_file(path, &query_str, Some(lang), p.max_results).ok()?;
+            match crate::ast::search::search_file(path, &query_str, Some(lang), p.max_results) {
+                Ok(results) => results,
+                Err(err) => {
+                    record_first_ast_search_scan_error(&scan_error, &err);
+                    return None;
+                }
+            };
         if results.is_empty() {
             return None;
         }
@@ -736,18 +819,21 @@ pub(super) fn handle_ast_search(
             .collect();
         Some(SearchFileResult { entries })
     });
+    let first_error = scan_error
+        .into_inner()
+        .unwrap_or_else(|poison| poison.into_inner());
     let all_matches: Vec<serde_json::Value> =
         par_results.into_iter().flat_map(|r| r.entries).collect();
-
-    if all_matches.is_empty() {
-        if let Some(err) = crate::ops::file::empty_scan_masked_by_unreadable(&paths, &cwd) {
-            return Err(McpError::invalid_params(err.msg, None));
-        }
-        return no_results("No matches found.");
-    }
-    let json = serde_json::to_string(&all_matches)
-        .map_err(|e| McpError::internal_error(format!("{e}"), None))?;
-    Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
+    let unreadable_msg = if first_error.is_none() && all_matches.is_empty() {
+        crate::ops::file::empty_scan_masked_by_unreadable(&paths, &cwd).map(|err| err.msg)
+    } else {
+        None
+    };
+    multi_file_ast_search_outcome(
+        first_error.as_ref(),
+        &all_matches,
+        unreadable_msg.as_deref(),
+    )
 }
 
 pub(super) fn handle_ast_refs(
@@ -1996,6 +2082,92 @@ impl Point {
     }
 
     #[test]
+    fn ast_search_multi_file_search_error_is_not_success() {
+        let dir = TempDir::new().unwrap();
+        let hit = dir.path().join("a_hit.rs");
+        let other = dir.path().join("z_other.py");
+        std::fs::write(&hit, "fn hit() {}\n").unwrap();
+        std::fs::write(&other, "x = 1\n").unwrap();
+        let query = "(function_item) @name";
+        let file_err = crate::ast::search::search_file(
+            &other,
+            query,
+            Some(crate::ast::Language::Python),
+            None,
+        )
+        .expect_err("rust query against python must be a search_file error");
+        let recorded = super::classify_ast_search_file_error(&file_err);
+        assert_eq!(recorded.kind, super::AstSearchScanFault::InvalidParams);
+        let matches = vec![serde_json::json!({"file": "a_hit.rs", "text": "fn hit"})];
+        let with_hit = super::multi_file_ast_search_outcome(Some(&recorded), &matches, None);
+        let err = with_hit.expect_err("a search_file error must not be a success payload");
+        let msg = err.message.as_ref();
+        assert!(
+            !msg.contains("No matches found"),
+            "partial matches must not hide the error: {msg}"
+        );
+        assert!(
+            msg.contains("invalid query"),
+            "must keep the search_file message: {msg}"
+        );
+        let with_none = super::multi_file_ast_search_outcome(Some(&recorded), &[], None);
+        let err = with_none.expect_err("an all-error scan must not be No matches found");
+        let msg = err.message.as_ref();
+        assert!(!msg.contains("No matches found"), "{msg}");
+
+        let timeout = anyhow::Error::new(crate::exit::ParseTimeoutError {
+            msg: "parse deadline exceeded for rust".into(),
+        });
+        let recorded_timeout = super::classify_ast_search_file_error(&timeout);
+        assert_eq!(
+            recorded_timeout.kind,
+            super::AstSearchScanFault::ParseTimeout
+        );
+        let timed = super::multi_file_ast_search_outcome(Some(&recorded_timeout), &matches, None)
+            .expect("timeout is a tool result, not invalid_params");
+        assert!(
+            timed.is_error.unwrap_or(false),
+            "a timeout must not be a success payload when another file matched"
+        );
+        let text = extract_text(&timed);
+        assert!(
+            text.contains("parse_timeout"),
+            "timeout must surface parse_timeout, got: {text}"
+        );
+        assert!(
+            text.contains("\"applied\":false") || text.contains("\"applied\": false"),
+            "parse_timeout JSON must set applied:false: {text}"
+        );
+        assert!(
+            !text.contains("No matches found"),
+            "timeout must not become No matches found: {text}"
+        );
+        assert!(
+            !text.contains("fn hit"),
+            "timeout must not return the other file's match: {text}"
+        );
+
+        let svc = make_service(&dir);
+        let walked = handle_ast_search(
+            &svc,
+            AstSearchParams {
+                path: ".".into(),
+                query: query.into(),
+                pattern: false,
+                lang: None,
+                max_results: None,
+            },
+        );
+        let err = walked.expect_err("the walk must use the same search_file decision");
+        let msg = err.message.as_ref();
+        assert!(!msg.contains("No matches found"), "{msg}");
+        assert_eq!(
+            err.message, recorded.message,
+            "the walk must surface the same search_file error"
+        );
+    }
+
+    #[test]
     // Unique: MCP validate envelope; sole-file timeout is not a walk-soft valid:false row.
     fn ast_validate_sole_file_timeout_is_parse_timeout() {
         let dir = TempDir::new().unwrap();
@@ -2268,11 +2440,11 @@ impl Point {
     }
 
     #[test]
-    fn ast_search_one_file_dir_binary_is_no_matches() {
+    fn ast_search_one_file_dir_binary_is_search_error() {
         let dir = TempDir::new().unwrap();
         std::fs::write(dir.path().join("only.rs"), b"fn main() {}\0").unwrap();
         let svc = make_service(&dir);
-        let result = handle_ast_search(
+        let err = handle_ast_search(
             &svc,
             AstSearchParams {
                 path: ".".into(),
@@ -2282,11 +2454,16 @@ impl Point {
                 max_results: None,
             },
         )
-        .expect("one-file dir must not hard-fail");
-        let text = extract_text(&result);
+        .expect_err("a search_file binary error must not become No matches found");
+        let msg = err.message.as_ref();
+        assert!(!msg.contains("No matches found"), "{msg}");
         assert!(
-            !text.to_lowercase().contains("binary"),
-            "dir walk must not name the directory as binary: {text}"
+            msg.contains("only.rs"),
+            "must name the file, not the directory: {msg}"
+        );
+        assert!(
+            msg.to_lowercase().contains("binary"),
+            "must keep the search_file binary message: {msg}"
         );
     }
 
