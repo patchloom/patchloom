@@ -333,8 +333,10 @@ fn workflow_includes_plan_require_change_and_command_position() {
             && out.contains("chpst")
             && out.contains("softlimit")
             && out.contains("envdir")
-            && out.contains("setlock"),
-        "agent-rules should name isolation/container/runit wrappers for command_position"
+            && out.contains("setlock")
+            && out.contains("cmd /c")
+            && out.contains("powershell"),
+        "agent-rules should name isolation/container/runit wrappers and Windows re-parsers for command_position"
     );
     let mcp = generate_agent_rules(&args(AgentMode::Mcp, AgentPlatform::All));
     assert!(

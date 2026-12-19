@@ -113,7 +113,8 @@
 //! `ReplaceOptions.command_position` rewrites invocable tokens
 //! (`pip install`, `sudo -E pip`, `timeout 30 pip`, `nice -n 10 pip`, `setsid pip`,
 //! `busybox wget`, `flock /tmp/l pip`, `runuser -u app pip`, `chpst -u app pip`,
-//! `with-contenv pip`, `envdir /env pip`) without touching arguments (`uv pip`) or
+//! `with-contenv pip`, `envdir /env pip`, `cmd /c pip`, `pwsh -Command pip`)
+//! without touching arguments (`uv pip`) or
 //! longer words (`pipenv`). Not the same as `word_boundary`. Incompatible with
 //! `regex`, `whole_line`, `multiline`, `nth`, insert before/after, fuzzy, and
 //! context anchors (typed `InvalidInput`). Works on `replace_text`,

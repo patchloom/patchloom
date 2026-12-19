@@ -9,8 +9,12 @@
 //! or after transparent prefixes (`sudo`, `env KEY=val`…, `timeout`, `nice`, `setsid`,
 //! `unshare` / `nsenter` / `taskset`, `chpst` / `softlimit`, `flock` / `chroot` /
 //! `envdir` / `setlock` + path, `xargs`, `eval`, and common option flags like `-E` / `-p`).
-//! It is **not** command position when it is an argument (`uv pip`) or inside a longer
-//! word (`pipenv`).
+//! Windows re-parsers are a separate pair, not entries in that prefix list:
+//! `cmd` / `cmd.exe` with `/c` or `/k`, and `powershell` / `pwsh` (optional `.exe`)
+//! with `-Command`, `-c`, `/Command`, or `/c`. One adjacent command-string quote
+//! is skipped for that pair only.
+//! It is **not** command position when it is an argument (`uv pip`, `cmd /c echo python`)
+//! or inside a longer word (`pipenv`).
 //!
 //! Known false positives:
 //! - `command -v pip` may treat `pip` as command position because `-v` is peeled
@@ -18,6 +22,11 @@
 //! - `sudo -u pip install` peels `pip` as the `-u` username argument, then rewrites
 //!   it when searching for the token `pip`. Prefer `sudo -u deploy pip` (real user
 //!   name) so the invocable token is not also the username.
+//!
+//! Known limitations:
+//! - `cmd /c echo python` does not rewrite `python`. The invocable token is `echo`.
+//! - Quotes are not peeled for `eval` (`eval "pip"` stays a non-match). The quote
+//!   skip applies only after a Windows command flag.
 
 /// Transparent prefixes that may appear before a command without making the
 /// next token an argument.
@@ -154,6 +163,17 @@ pub fn is_command_position(content: &str, start: usize, end: usize) -> bool {
         // position. A closing backtick is even-count on the line (#2508).
         if last == b'(' || (last == b'`' && odd_unescaped_backticks_on_line(rest)) {
             return true;
+        }
+
+        // Before generic `-` flags. `-c` / `-Command` are option flags for every
+        // program; peeling them first would forget which shell owned the flag.
+        // Cmd and PowerShell stay off `TRANSPARENT_PREFIXES` so `cmd python`
+        // and `powershell -File python` do not become commands.
+        if let Some(peeled) = try_peel_windows_command_reparser(rest) {
+            // Equal length would spin the lookback.
+            debug_assert!(peeled.len() < rest.len());
+            rest = peeled;
+            continue;
         }
 
         // Peel one transparent prefix token (or env assignment) from the end.
@@ -520,6 +540,359 @@ fn last_shell_token(s: &str) -> Option<(usize, &str)> {
         return None;
     }
     Some((i, &s[i..end]))
+}
+
+/// Which Windows shells a command flag can introduce. `/c` starts in both
+/// sets; the basename or a one-family startup switch narrows it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WindowsShell {
+    Cmd,
+    PowerShell,
+}
+
+#[derive(Clone, Copy)]
+struct FlagOwners {
+    cmd: bool,
+    powershell: bool,
+}
+
+impl FlagOwners {
+    fn any(self) -> bool {
+        self.cmd || self.powershell
+    }
+
+    fn allows(self, shell: WindowsShell) -> bool {
+        match shell {
+            WindowsShell::Cmd => self.cmd,
+            WindowsShell::PowerShell => self.powershell,
+        }
+    }
+
+    fn narrow_to(&mut self, shell: WindowsShell) {
+        match shell {
+            WindowsShell::Cmd => self.powershell = false,
+            WindowsShell::PowerShell => self.cmd = false,
+        }
+    }
+}
+
+/// Exact command-flag spellings. Not a prefix match. Case-insensitive.
+fn flag_owners(token: &str) -> FlagOwners {
+    let cmd = token.eq_ignore_ascii_case("/c") || token.eq_ignore_ascii_case("/k");
+    let powershell = token.eq_ignore_ascii_case("-c")
+        || token.eq_ignore_ascii_case("-command")
+        || token.eq_ignore_ascii_case("/c")
+        || token.eq_ignore_ascii_case("/command");
+    FlagOwners { cmd, powershell }
+}
+
+fn basename_shell(token: &str) -> Option<WindowsShell> {
+    let base = token.rsplit(['/', '\\']).next().unwrap_or(token);
+    if base.eq_ignore_ascii_case("cmd") || base.eq_ignore_ascii_case("cmd.exe") {
+        Some(WindowsShell::Cmd)
+    } else if base.eq_ignore_ascii_case("powershell")
+        || base.eq_ignore_ascii_case("powershell.exe")
+        || base.eq_ignore_ascii_case("pwsh")
+        || base.eq_ignore_ascii_case("pwsh.exe")
+    {
+        Some(WindowsShell::PowerShell)
+    } else {
+        None
+    }
+}
+
+fn eq_any_ignore_ascii(token: &str, names: &[&str]) -> bool {
+    names.iter().any(|name| token.eq_ignore_ascii_case(name))
+}
+
+fn is_cmd_novalue_switch(token: &str) -> bool {
+    eq_any_ignore_ascii(token, &["/d", "/q", "/a", "/u", "/s", "/x", "/y"])
+}
+
+fn is_cmd_value_switch(token: &str) -> bool {
+    eq_any_ignore_ascii(token, &["/e", "/f", "/v", "/t"])
+}
+
+fn is_cmd_switch(token: &str) -> bool {
+    is_cmd_novalue_switch(token) || is_cmd_value_switch(token)
+}
+
+/// Body of a single `-` or `/` flag. `--foo` is not a PowerShell boolean.
+fn ps_flag_body(token: &str) -> Option<&str> {
+    if let Some(body) = token.strip_prefix('-') {
+        if body.is_empty() || body.starts_with('-') {
+            return None;
+        }
+        return Some(body);
+    }
+    let body = token.strip_prefix('/')?;
+    if body.is_empty() { None } else { Some(body) }
+}
+
+fn ps_body_is(token: &str, names: &[&str]) -> bool {
+    let Some(body) = ps_flag_body(token) else {
+        return false;
+    };
+    names.iter().any(|name| body.eq_ignore_ascii_case(name))
+}
+
+fn is_powershell_boolean(token: &str) -> bool {
+    ps_body_is(
+        token,
+        &[
+            "noprofile",
+            "nop",
+            "nologo",
+            "nol",
+            "noninteractive",
+            "noni",
+            "noexit",
+            "noe",
+            "sta",
+            "mta",
+            "login",
+        ],
+    )
+}
+
+fn is_ps_value_switch(token: &str) -> bool {
+    ps_body_is(
+        token,
+        &[
+            "executionpolicy",
+            "ep",
+            "inputformat",
+            "outputformat",
+            "windowstyle",
+            "version",
+            "configurationname",
+            "psconsolefile",
+            "workingdirectory",
+        ],
+    )
+}
+
+fn value_switch_family(token: &str) -> Option<WindowsShell> {
+    if is_cmd_value_switch(token) {
+        Some(WindowsShell::Cmd)
+    } else if is_ps_value_switch(token) {
+        Some(WindowsShell::PowerShell)
+    } else {
+        None
+    }
+}
+
+fn strip_ascii_suffix(s: &str, byte: u8) -> Option<&str> {
+    if s.as_bytes().last() == Some(&byte) {
+        Some(&s[..s.len() - 1])
+    } else {
+        None
+    }
+}
+
+/// Peel one Windows `shell + command flag` pair from the end of `rest`.
+///
+/// Returns a strict prefix. Quote characters are classified, not deleted
+/// from the caller's output: only the matched command span is rewritten.
+fn try_peel_windows_command_reparser(rest: &str) -> Option<&str> {
+    let rest = trim_hws(rest);
+    if let Some(peeled) = peel_after_flag(rest, None)
+        && peeled.len() < rest.len()
+    {
+        return Some(peeled);
+    }
+    // One adjacent command-string opener. Do not scan for a matching closer:
+    // that would rewrite `python` inside `cmd /c "echo python"`.
+    if let Some(stripped) = strip_ascii_suffix(rest, b'"')
+        && let Some(peeled) = peel_after_flag(stripped, Some('"'))
+        && peeled.len() < rest.len()
+    {
+        return Some(peeled);
+    }
+    // Cmd.exe does not treat `'` or `{` as quoting.
+    if let Some(stripped) = strip_ascii_suffix(rest, b'\'')
+        && let Some(peeled) = peel_after_flag(stripped, Some('\''))
+        && peeled.len() < rest.len()
+    {
+        return Some(peeled);
+    }
+    if let Some(stripped) = strip_ascii_suffix(rest, b'{')
+        && let Some(peeled) = peel_after_flag(stripped, Some('{'))
+        && peeled.len() < rest.len()
+    {
+        return Some(peeled);
+    }
+    None
+}
+
+fn peel_after_flag(rest: &str, opener: Option<char>) -> Option<&str> {
+    let (flag_start, flag) = last_shell_token(rest)?;
+    let mut possible = flag_owners(flag);
+    if !possible.any() {
+        return None;
+    }
+    if matches!(opener, Some('\'' | '{')) {
+        possible.cmd = false;
+        if !possible.any() {
+            return None;
+        }
+    }
+    // `left` always starts at byte 0 of `rest` (end-trim and prefix slices only).
+    let mut left = &rest[..flag_start];
+    loop {
+        left = trim_hws(left);
+        if left.is_empty() {
+            return None;
+        }
+        debug_assert!(std::ptr::eq(rest.as_ptr(), left.as_ptr()));
+        let last = *left.as_bytes().last()?;
+        if last == b'"' || last == b'\'' {
+            return quoted_program_prefix(rest, left, possible);
+        }
+        let (tok_start, token) = last_shell_token(left)?;
+        if let Some(shell) = basename_shell(token)
+            && possible.allows(shell)
+        {
+            let path_start = unquoted_path_start(left, tok_start)?;
+            if path_start >= rest.len() {
+                return None;
+            }
+            return Some(&rest[..path_start]);
+        }
+        if is_cmd_novalue_switch(token) && possible.cmd {
+            if !is_powershell_boolean(token) {
+                possible.powershell = false;
+            }
+            if !possible.any() {
+                return None;
+            }
+            left = &left[..tok_start];
+            continue;
+        }
+        if (token == "--" || is_powershell_boolean(token)) && possible.powershell {
+            if !is_cmd_switch(token) {
+                possible.cmd = false;
+            }
+            if !possible.any() {
+                return None;
+            }
+            left = &left[..tok_start];
+            continue;
+        }
+        if let Some(next) = peel_value_switch(left, tok_start, &mut possible) {
+            left = next;
+            continue;
+        }
+        return None;
+    }
+}
+
+/// Drop the closer that sits after a quoted exe, then scan back to its opener.
+///
+/// The closer is the last byte of `left` (`pwsh.exe"`), not the byte before
+/// the basename. `Program Files` is one argv word only inside that pair.
+/// The basename is that whole word split on `\` and `/` only, so
+/// `"note pwsh.exe"` is not `pwsh.exe`.
+fn quoted_program_prefix<'a>(
+    rest: &'a str,
+    left: &'a str,
+    possible: FlagOwners,
+) -> Option<&'a str> {
+    let closer = *left.as_bytes().last()?;
+    if left.len() < 2 {
+        return None;
+    }
+    let inner = &left[..left.len() - 1];
+    // Start at the last token so a trailing non-token still fails closed.
+    // The exe check uses the quoted word, not this token: a space inside
+    // the quotes is part of one argv word.
+    let (tok_start, _) = last_shell_token(inner)?;
+    if tok_start == 0 {
+        return None;
+    }
+    let bytes = inner.as_bytes();
+    let mut i = tok_start;
+    while i > 0 {
+        let b = bytes[i - 1];
+        if b == closer {
+            let word = &inner[i..];
+            let shell = basename_shell(word)?;
+            if !possible.allows(shell) {
+                return None;
+            }
+            return Some(&rest[..i - 1]);
+        }
+        if matches!(b, b'\n' | b'\r' | b'|' | b';' | b'&') || !b.is_ascii() {
+            return None;
+        }
+        if b == b' ' || b == b'\t' || b == b'\\' || b == b'/' || b == b':' || is_token_char(b) {
+            i -= 1;
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+/// Byte index where an unquoted exe path starts. `None` on a non-ASCII byte.
+///
+/// `:` and `\` are not token characters, so `C:\Windows\System32\cmd.exe`
+/// tokenizes as `cmd.exe` with the drive prefix still sitting in front.
+/// Consuming those bytes keeps `last_shell_token` from stopping on `\`.
+fn unquoted_path_start(left: &str, tok_start: usize) -> Option<usize> {
+    if tok_start == 0 {
+        return Some(0);
+    }
+    let bytes = left.as_bytes();
+    let mut i = tok_start;
+    while i > 0 {
+        let b = bytes[i - 1];
+        if !b.is_ascii() {
+            return None;
+        }
+        if is_token_char(b) || b == b'\\' || b == b'/' || b == b':' {
+            i -= 1;
+            continue;
+        }
+        break;
+    }
+    Some(i)
+}
+
+/// Skip one value word and the switch that owns it. One trailing `:` only.
+fn peel_value_switch<'a>(
+    left: &'a str,
+    tok_start: usize,
+    possible: &mut FlagOwners,
+) -> Option<&'a str> {
+    let before = trim_hws(&left[..tok_start]);
+    if let Some((switch_start, switch)) = last_shell_token(before) {
+        return accept_value_switch(left, switch_start, switch, possible);
+    }
+    let bytes = before.as_bytes();
+    if bytes.last() != Some(&b':') {
+        return None;
+    }
+    let without = &before[..before.len() - 1];
+    let (switch_start, switch) = last_shell_token(without)?;
+    accept_value_switch(left, switch_start, switch, possible)
+}
+
+fn accept_value_switch<'a>(
+    left: &'a str,
+    switch_start: usize,
+    switch: &str,
+    possible: &mut FlagOwners,
+) -> Option<&'a str> {
+    let family = value_switch_family(switch)?;
+    if !possible.allows(family) {
+        return None;
+    }
+    possible.narrow_to(family);
+    if switch_start >= left.len() {
+        return None;
+    }
+    Some(&left[..switch_start])
 }
 
 #[cfg(test)]
@@ -1268,6 +1641,230 @@ mod tests {
             replace_command_position("echo eval pip\n", "pip", "uv").1,
             0
         );
+    }
+
+    fn rewrite_python(input: &str) -> (String, usize) {
+        replace_command_position(input, "python", "python3")
+    }
+
+    #[test]
+    fn windows_command_reparser_rewrites_inner_command() {
+        let cases = [
+            ("cmd /c python script.py\n", "cmd /c python3 script.py\n"),
+            ("cmd.exe /c python\n", "cmd.exe /c python3\n"),
+            ("CMD /C python\n", "CMD /C python3\n"),
+            ("CmD.eXe /k python\n", "CmD.eXe /k python3\n"),
+            (
+                "cmd /c \"python script.py\"\n",
+                "cmd /c \"python3 script.py\"\n",
+            ),
+            ("cmd /c\"python\"\n", "cmd /c\"python3\"\n"),
+            ("cmd /d /c python\n", "cmd /d /c python3\n"),
+            (
+                "cmd /s /c \"python script.py\"\n",
+                "cmd /s /c \"python3 script.py\"\n",
+            ),
+            ("cmd /e:on /c python\n", "cmd /e:on /c python3\n"),
+            (
+                "powershell -ExecutionPolicy:Bypass -c python\n",
+                "powershell -ExecutionPolicy:Bypass -c python3\n",
+            ),
+            (
+                "pwsh -NoProfile /c python\n",
+                "pwsh -NoProfile /c python3\n",
+            ),
+            (
+                "powershell.exe -NoProfile /Command python\n",
+                "powershell.exe -NoProfile /Command python3\n",
+            ),
+            (
+                "powershell /NoProfile /c python\n",
+                "powershell /NoProfile /c python3\n",
+            ),
+            ("cmd /q /a /c python\n", "cmd /q /a /c python3\n"),
+            (
+                "C:\\Windows\\System32\\cmd.exe /c python\n",
+                "C:\\Windows\\System32\\cmd.exe /c python3\n",
+            ),
+            (
+                "C:/Windows/System32/cmd.exe /c python\n",
+                "C:/Windows/System32/cmd.exe /c python3\n",
+            ),
+            (
+                "\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -Command python\n",
+                "\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -Command python3\n",
+            ),
+            (
+                "powershell -Command python script.py\n",
+                "powershell -Command python3 script.py\n",
+            ),
+            ("powershell -c python\n", "powershell -c python3\n"),
+            (
+                "powershell.exe -NoProfile -Command python\n",
+                "powershell.exe -NoProfile -Command python3\n",
+            ),
+            (
+                "pwsh -c \"python script.py\"\n",
+                "pwsh -c \"python3 script.py\"\n",
+            ),
+            (
+                "pwsh -Command 'python script.py'\n",
+                "pwsh -Command 'python3 script.py'\n",
+            ),
+            ("pwsh -Command {python}\n", "pwsh -Command {python3}\n"),
+            (
+                "powershell -ExecutionPolicy Bypass -c python\n",
+                "powershell -ExecutionPolicy Bypass -c python3\n",
+            ),
+            (
+                "powershell -ep Bypass -NoProfile -c python\n",
+                "powershell -ep Bypass -NoProfile -c python3\n",
+            ),
+            ("sudo cmd /c python\n", "sudo cmd /c python3\n"),
+            ("timeout 30 cmd /c python\n", "timeout 30 cmd /c python3\n"),
+            (
+                "nice -n 10 pwsh -c python\n",
+                "nice -n 10 pwsh -c python3\n",
+            ),
+            ("FOO=1 cmd /c python\n", "FOO=1 cmd /c python3\n"),
+            ("cmd /c python && python\n", "cmd /c python3 && python3\n"),
+            ("cmd\t/c\tpython\n", "cmd\t/c\tpython3\n"),
+            ("cmd /c python\r\n", "cmd /c python3\r\n"),
+        ];
+        for (input, expected) in cases {
+            let (out, n) = rewrite_python(input);
+            let want = if input.contains("&&") { 2 } else { 1 };
+            assert_eq!(n, want, "count input={input:?} out={out:?}");
+            assert_eq!(out, expected, "text input={input:?}");
+        }
+        let (out, n) = rewrite_python("python ; cmd /c echo python\n");
+        assert_eq!(n, 1, "out={out:?}");
+        assert_eq!(out, "python3 ; cmd /c echo python\n");
+    }
+
+    #[test]
+    fn windows_command_reparser_refusals() {
+        let refused = [
+            "cmd /c echo python\n",
+            "cmd /c \"echo python\"\n",
+            "echo cmd /c python\n",
+            "echo \"cmd /c python\"\n",
+            "cmd python\n",
+            "cmd /c /d python\n",
+            "/c python\n",
+            "powershell -File python\n",
+            "pwsh -File \"python\"\n",
+            "powershell -EncodedCommand QUJD python\n",
+            "pwsh -File script.ps1 -c python\n",
+            "pwsh -Command --% python\n",
+            "powershell -Command echo python\n",
+            "C:\\python\\script.py\n",
+            "cmd /c python3\n",
+            "cmd /c python.exe\n",
+            "CMD /C Python\n",
+            "sh -c python\n",
+            "busybox sh -c python\n",
+            "eval \"python\"\n",
+            "eval \"pip install\"\n",
+            "cmd -c python\n",
+            "cmd /c 'python'\n",
+            "cmd /c {python}\n",
+            "pwsh /k python\n",
+            "powershell /k python\n",
+            "echo \"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -Command python\n",
+            "\"C:\\Program Files\\pwsh.exe -Command python\n",
+            "\"note pwsh.exe\" -Command python\n",
+            "sudo \"note pwsh.exe\" -Command python\n",
+            "cmd /c /c python\n",
+            "echo \"python\"\n",
+        ];
+        for input in refused {
+            let (out, n) = rewrite_python(input);
+            assert_eq!(n, 0, "rewrote {input:?} -> {out:?}");
+            assert_eq!(out, input, "bytes changed for {input:?}");
+        }
+        assert!(
+            !TRANSPARENT_PREFIXES.iter().any(|prefix| {
+                prefix.eq_ignore_ascii_case("cmd")
+                    || prefix.eq_ignore_ascii_case("powershell")
+                    || prefix.eq_ignore_ascii_case("pwsh")
+            }),
+            "windows shells are a flag pair, not transparent prefixes"
+        );
+    }
+
+    #[test]
+    fn windows_reparser_keeps_unix_peels() {
+        assert_eq!(
+            replace_command_position("eval pip install\n", "pip", "uv").0,
+            "eval uv install\n"
+        );
+        assert_eq!(
+            replace_command_position("eval \"pip install\"\n", "pip", "uv").1,
+            0
+        );
+        assert_eq!(
+            replace_command_position("echo eval pip\n", "pip", "uv").1,
+            0
+        );
+        assert_eq!(
+            replace_command_position("sudo pip install\n", "pip", "uv").0,
+            "sudo uv install\n"
+        );
+        assert_eq!(
+            replace_command_position("timeout 30 pip install\n", "pip", "uv").0,
+            "timeout 30 uv install\n"
+        );
+        assert_eq!(
+            replace_command_position("nice -n 10 pip install\n", "pip", "uv").0,
+            "nice -n 10 uv install\n"
+        );
+        assert_eq!(
+            replace_command_position("ionice -c 3 pip install\n", "pip", "uv").0,
+            "ionice -c 3 uv install\n"
+        );
+        assert_eq!(
+            replace_command_position("busybox wget http://x\n", "wget", "curl").0,
+            "busybox curl http://x\n"
+        );
+        assert_eq!(
+            replace_command_position("sudo -u pip install\n", "pip", "uv").0,
+            "sudo -u uv install\n"
+        );
+        assert_eq!(
+            replace_command_position("sh -c python\n", "python", "python3").1,
+            0
+        );
+        assert_eq!(
+            replace_command_position("busybox sh -c python\n", "python", "python3").1,
+            0
+        );
+    }
+
+    #[test]
+    fn windows_reparser_mid_codepoint_does_not_panic() {
+        assert!(!is_command_position("", 0, 1));
+        let (out, n) = replace_command_position("", "python", "python3");
+        assert_eq!(n, 0);
+        assert_eq!(out, "");
+        let open = "cmd /c \"";
+        assert!(!is_command_position(open, 0, 1));
+        let (out, n) = replace_command_position(open, "python", "python3");
+        assert_eq!(n, 0);
+        assert_eq!(out, open);
+        let prefix = "BҸ+B";
+        assert!(!prefix.is_char_boundary(2));
+        assert!(!is_command_position(prefix, 2, 3));
+        let (out, n) = replace_command_position(prefix, "python", "python3");
+        assert_eq!(n, 0);
+        assert_eq!(out, prefix);
+        let quoted = "cmd /c \"Ҹpython\"";
+        let idx = quoted.find('Ҹ').expect("fixture");
+        assert!(!quoted.is_char_boundary(idx + 1));
+        assert!(!is_command_position(quoted, idx + 1, idx + 2));
+        let (out, n) = replace_command_position(quoted, "python", "python3");
+        assert_eq!(n, 0);
+        assert_eq!(out, quoted);
     }
 
     #[test]

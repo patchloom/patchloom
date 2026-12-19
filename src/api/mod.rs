@@ -528,7 +528,8 @@ pub struct ReplaceOptions {
     /// line / after `&&` `|` `;` / newlines, after transparent prefixes like
     /// `sudo`, `env KEY=val`, `timeout 30`, `nice -n 10`, `stdbuf`, `ionice`,
     /// `setsid`, `unshare`/`nsenter`/`taskset`/`prlimit`/`numactl`/`chrt`/
-    /// `setpriv`, `busybox`, `runuser`, `flock`/`chroot` + path, and option
+    /// `setpriv`, `busybox`, `runuser`, `flock`/`chroot` + path, `cmd /c`,
+    /// `powershell -Command`, `pwsh /c`, and option
     /// flags like `-E` / `-p` or arg-taking `-u USER`). Does not match inside
     /// longer tokens (`pip` vs `pipenv`) or as arguments (`uv pip`). Opt-in;
     /// not the same as `word_boundary`. See #1494.

@@ -12042,6 +12042,117 @@ fn test_tx_ast_rewrite_signature_apply() {
 
 #[cfg(feature = "ast")]
 #[test]
+fn test_tx_ast_rewrite_signature_swift_apply() {
+    let dir = TempDir::new().unwrap();
+    let original =
+        "public func process<T>(x: T) async throws -> Int where T: Equatable {\n    return 1\n}\n";
+    fs::write(dir.path().join("Widget.swift"), original).unwrap();
+    let plan = serde_json::json!({
+        "version": 1,
+        "operations": [{
+            "op": "ast.rewrite_signature",
+            "path": "Widget.swift",
+            "old": "process",
+            "parameters": "(x: T, y: Int)",
+            "return_type": "-> String"
+        }]
+    });
+    fs::write(
+        dir.path().join("plan.json"),
+        serde_json::to_string(&plan).unwrap(),
+    )
+    .unwrap();
+    Command::cargo_bin("patchloom")
+        .unwrap()
+        .args(["--cwd"])
+        .arg(dir.path())
+        .args(["tx", "plan.json", "--apply"])
+        .assert()
+        .code(0);
+    let on_disk = fs::read_to_string(dir.path().join("Widget.swift")).unwrap();
+    assert!(
+        on_disk.contains("async throws -> String where T: Equatable"),
+        "{on_disk}"
+    );
+    assert!(on_disk.contains("return 1"), "{on_disk}");
+    assert!(!on_disk.contains("String{"), "{on_disk}");
+    assert!(!on_disk.contains("Stringwhere"), "{on_disk}");
+}
+
+#[cfg(feature = "ast")]
+#[test]
+fn test_tx_ast_rewrite_signature_shell_parameters_invalid() {
+    let dir = TempDir::new().unwrap();
+    let original = "bar() { echo 1; }\n";
+    fs::write(dir.path().join("script.sh"), original).unwrap();
+    let plan = serde_json::json!({
+        "version": 1,
+        "operations": [{
+            "op": "ast.rewrite_signature",
+            "path": "script.sh",
+            "old": "bar",
+            "parameters": "(a)"
+        }]
+    });
+    fs::write(
+        dir.path().join("plan.json"),
+        serde_json::to_string(&plan).unwrap(),
+    )
+    .unwrap();
+    let out = Command::cargo_bin("patchloom")
+        .unwrap()
+        .args(["--cwd"])
+        .arg(dir.path())
+        .args(["--json", "tx", "plan.json", "--apply"])
+        .assert()
+        .code(1)
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["error_kind"], "invalid_input", "{v}");
+    assert_eq!(v["applied"], false, "{v}");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("script.sh")).unwrap(),
+        original
+    );
+}
+
+#[cfg(feature = "ast")]
+#[test]
+fn test_tx_ast_rewrite_signature_ruby_return_invalid() {
+    let dir = TempDir::new().unwrap();
+    let original = "def process(data)\n  data\nend\n";
+    fs::write(dir.path().join("lib.rb"), original).unwrap();
+    let plan = serde_json::json!({
+        "version": 1,
+        "operations": [{
+            "op": "ast.rewrite_signature",
+            "path": "lib.rb",
+            "old": "process",
+            "return_type": "-> Integer"
+        }]
+    });
+    fs::write(
+        dir.path().join("plan.json"),
+        serde_json::to_string(&plan).unwrap(),
+    )
+    .unwrap();
+    Command::cargo_bin("patchloom")
+        .unwrap()
+        .args(["--cwd"])
+        .arg(dir.path())
+        .args(["--json", "tx", "plan.json", "--apply"])
+        .assert()
+        .code(1);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("lib.rb")).unwrap(),
+        original
+    );
+}
+
+#[cfg(feature = "ast")]
+#[test]
 fn test_tx_ast_rewrite_signature_missing_function_exits_3() {
     let dir = TempDir::new().unwrap();
     fs::write(dir.path().join("lib.rs"), "fn process() {}\n").unwrap();

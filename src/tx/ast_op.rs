@@ -379,6 +379,16 @@ pub(crate) fn execute_ast_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::Re
                 }
                 .into());
             }
+            let edit = crate::ast::rewrite::FunctionSigEdit {
+                visibility: visibility.clone(),
+                parameters: parameters.clone(),
+                return_type: return_type.clone(),
+            };
+            // Caps and return shape are string checks. A refused field must not
+            // wait on the parse deadline.
+            if new_signature.is_none() {
+                crate::ast::rewrite::reject_sig_edit_strings(lang_val, &edit)?;
+            }
             let tree = match tx.parse_ast_cached(&abs, &content, lang_val) {
                 Ok((tree, _)) => Some(tree),
                 Err(crate::ast::ParseFailure::DeadlineExceeded) => {
@@ -408,11 +418,6 @@ pub(crate) fn execute_ast_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::Re
                     new_sig,
                 )
             } else {
-                let edit = crate::ast::rewrite::FunctionSigEdit {
-                    visibility: visibility.clone(),
-                    parameters: parameters.clone(),
-                    return_type: return_type.clone(),
-                };
                 match crate::ast::rewrite::try_rewrite_function_signature_in_tree(
                     &content,
                     tree.as_ref(),
@@ -1225,5 +1230,77 @@ mod tests {
             "two replaces on one file must not cold-parse each op twice, got {n}"
         );
         assert!(n >= 1, "at least one parse must run, got {n}");
+    }
+
+    fn nested_bash_source(depth: usize) -> String {
+        let mut source = String::from("echo ");
+        for _ in 0..depth {
+            source.push_str("$(");
+        }
+        source.push('1');
+        for _ in 0..depth {
+            source.push(')');
+        }
+        source.push('\n');
+        source
+    }
+
+    fn bash_source_past_deadline() -> String {
+        for depth in [4_000usize, 20_000, 80_000] {
+            let source = nested_bash_source(depth);
+            let _guard = crate::ast::ParseTimeoutGuard::set(std::time::Duration::from_millis(1));
+            if matches!(
+                crate::ast::try_parse_source(&source, crate::ast::Language::Shell),
+                Err(crate::ast::ParseFailure::DeadlineExceeded)
+            ) {
+                return source;
+            }
+        }
+        panic!("bash nest never exceeded a 1ms parse deadline");
+    }
+
+    #[test]
+    fn shell_signature_refusal_precedes_parse_deadline() {
+        let source = bash_source_past_deadline();
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("script.sh");
+        fs::write(&path, &source).unwrap();
+        let plan = crate::plan::Plan {
+            version: crate::plan::SCHEMA_VERSION,
+            cwd: None,
+            operations: vec![crate::plan::Operation::AstRewriteSignature {
+                path: "script.sh".into(),
+                old: "bar".into(),
+                new_signature: None,
+                visibility: None,
+                parameters: Some("(a)".into()),
+                return_type: None,
+                lang: Some("shell".into()),
+            }],
+            write_policy: None,
+            strict: None,
+            format: None,
+            validate: None,
+            verify: None,
+            for_each: None,
+            agent_preset: false,
+            expected_sha256: None,
+        };
+        crate::ast::reset_parse_count();
+        let _guard = crate::ast::ParseTimeoutGuard::set(std::time::Duration::from_millis(1));
+        let report = crate::tx::execute_plan_direct(plan, dir.path(), None).expect("plan runs");
+        assert!(!report.ok, "{report:?}");
+        assert_eq!(
+            report.error_kind.as_deref(),
+            Some("invalid_input"),
+            "{report:?}"
+        );
+        assert!(!report.applied, "{report:?}");
+        assert_eq!(
+            crate::ast::take_parse_count(),
+            0,
+            "refused shell edit must not parse"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), source);
     }
 }

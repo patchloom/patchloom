@@ -7426,6 +7426,38 @@ fn replace_in_content_command_position_pip() {
 }
 
 #[test]
+fn replace_in_content_command_position_cmd_reparser() {
+    let r = replace_in_content(
+        "cmd /c python script.py\n",
+        "python",
+        "python3",
+        &ReplaceOptions {
+            command_position: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(r.match_count, 1);
+    assert_eq!(r.new_content, "cmd /c python3 script.py\n");
+
+    let err = replace_in_content(
+        "cmd /c echo python\n",
+        "python",
+        "python3",
+        &ReplaceOptions {
+            command_position: true,
+            require_change: true,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        crate::fallback::edit_error_kind(&err),
+        Some(EditErrorKind::NoMatch)
+    );
+}
+
+#[test]
 fn replace_in_content_command_position_timeout_and_nice() {
     let r = replace_in_content(
         "timeout 30 pip install x
@@ -7776,6 +7808,46 @@ fn ast_rewrite_signature_in_content_structured() {
         assert!(r.changed);
         assert!(r.new_content.contains("u64"), "got: {}", r.new_content);
     }
+}
+
+#[cfg(all(feature = "ast", any(feature = "cli", feature = "files")))]
+#[test]
+fn ast_rewrite_signature_in_content_kotlin_and_ruby_return() {
+    use crate::ast::Language;
+    use crate::ast::rewrite::FunctionSigEdit;
+
+    let src = "fun process(x: Int): Int {\n    return x\n}\n";
+    let edit = FunctionSigEdit {
+        parameters: Some("(x: Int, y: Int)".into()),
+        return_type: Some(": List<Int>".into()),
+        ..Default::default()
+    };
+    let r =
+        ast_rewrite_signature_in_content(src, "process", &edit, None, Language::Kotlin).unwrap();
+    assert!(r.changed);
+    assert!(
+        r.new_content
+            .contains("fun process(x: Int, y: Int): List<Int>"),
+        "{}",
+        r.new_content
+    );
+    assert!(r.new_content.contains("return x"), "{}", r.new_content);
+
+    let err = ast_rewrite_signature_in_content(
+        "def process(data)\n  data\nend\n",
+        "process",
+        &FunctionSigEdit {
+            return_type: Some("-> Integer".into()),
+            ..Default::default()
+        },
+        None,
+        Language::Ruby,
+    )
+    .unwrap_err();
+    assert_eq!(
+        crate::fallback::edit_error_kind(&err),
+        Some(EditErrorKind::InvalidInput)
+    );
 }
 
 #[cfg(all(feature = "ast", any(feature = "cli", feature = "files")))]

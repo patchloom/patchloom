@@ -671,7 +671,7 @@ These are meaningful command-specific modes that change how a top-level command 
 <!-- ref:replace-mode:command-position -->
 ### `replace --command-position` / library `ReplaceOptions.command_position`
 
-- **What it does:** Replaces only tokens in shell **command position** (start of line, after `&&` `|` `;` / newlines, after wrappers like `sudo`, `timeout 30`, `nice -n 10`, `setsid`, `unshare`/`nsenter`/`taskset`/`prlimit`/`numactl`/`chrt`/`setpriv`, `runuser -u USER`, `busybox`, `chpst -u app`, `softlimit -m N`, `flock /lock`, `chroot /jail`, `envdir /env`, `setlock /lock`, `xargs`, `eval`, `source`, `env KEY=val`). Does not rewrite arguments (`uv pip`) or longer words (`pipenv`). Literal only. Also available on plan/MCP replace and `batch_replace`.
+- **What it does:** Replaces only tokens in shell **command position** (start of line, after `&&` `|` `;` / newlines, after wrappers like `sudo`, `timeout 30`, `nice -n 10`, `setsid`, `unshare`/`nsenter`/`taskset`/`prlimit`/`numactl`/`chrt`/`setpriv`, `runuser -u USER`, `busybox`, `chpst -u app`, `softlimit -m N`, `flock /lock`, `chroot /jail`, `envdir /env`, `setlock /lock`, `xargs`, `eval`, `source`, `env KEY=val`, `cmd /c`, `pwsh -Command`). Does not rewrite arguments (`uv pip`, `cmd /c echo python`) or longer words (`pipenv`). Literal only. Also available on plan/MCP replace and `batch_replace`.
 - **Use when:** Migrating install tooling in shell scripts or agent-generated commands without breaking package names that embed the same substring.
 - **Prefer instead:** Ordinary replace or `word_boundary` for identifiers. Cannot combine with `regex`, `case_insensitive`, `word_boundary`, `fuzzy`, `nth`, multiline/whole-line, context anchors, or insert-before/after.
 
@@ -1436,7 +1436,7 @@ The operations below are the building blocks inside `operations`.
 - **Use when:** Changing parameter lists, visibility, or return types without a brittle line scan (LLM agent hosts and embedders).
 - **Failure behavior:** Missing function name exits 3 (`no_matches`) with the function name in the error; JSON plans report `error_kind: "no_matches"`.
 - **Visibility:** On Java, `visibility` replaces only `public`, `protected`, or `private`. `static`, `final`, and annotations stay. When there is no access keyword, the new visibility is inserted at the start of the signature.
-- **Return type:** On C and C++, the span includes qualified names, `auto`, `decltype`, and a preceding type qualifier such as `const` when only whitespace separates it from the type.
+- **Return type:** On C and C++, the span includes qualified names, `auto`, `decltype`, and a preceding type qualifier such as `const` when only whitespace separates it from the type. Swift takes `-> Int` (the arrow is part of the text). Kotlin and PHP take `: Int` or `: string` (the colon is part of the text). C# takes the type only, such as `Task<string>`, placed before the name; an empty C# return is `invalid_input`. Ruby can replace parameters and has no return type. Shell parameters and return types, a Ruby return type, visibility on these languages, and HTML or CSS stay `invalid_input` and do not write.
 - **Related:** `ast.replace`, `ast.rename`
 
 <!-- ref:tx-op:ast.insert -->
@@ -1555,11 +1555,15 @@ When rewriting package managers or CLI tools in scripts (`pip` → `uv`, `wget` 
 ```text
 # before
 sudo pip install foo
+cmd /c pip install foo
+pwsh -Command pip list
 uv pip list
 pipenv run test
 
 # after (command_position)
 sudo uv install foo
+cmd /c uv install foo
+pwsh -Command uv list
 uv pip list          # argument pip kept
 pipenv run test      # longer token kept
 ```
