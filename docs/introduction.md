@@ -82,7 +82,8 @@ replace paths share one policy (`unique`, `require_change`, fuzzy at
 `api::refuse_batch_if_suspicious_fuzzy` after buffer multi-op (#2064). Opt-in
 `command_position` rewrites shell command tokens without touching arguments
 (including after `sudo` / `timeout 30` / `nice -n 10` / `setsid` / `busybox` /
-`runuser` / `flock` / `chroot` wrappers, across lines). The same replace options
+`runuser` / `flock` / `chroot` / `cmd /c` / `pwsh -Command` wrappers, across lines).
+The same replace options
 are available on the CLI (`patchloom replace … --require-change --command-position`),
 plan/MCP replace, and `batch_replace`. See the
 [crate documentation](https://docs.rs/patchloom) and the

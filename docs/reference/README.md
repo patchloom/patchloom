@@ -671,7 +671,7 @@ These are meaningful command-specific modes that change how a top-level command 
 <!-- ref:replace-mode:command-position -->
 ### `replace --command-position` / library `ReplaceOptions.command_position`
 
-- **What it does:** Replaces only tokens in shell **command position** (start of line, after `&&` `|` `;` / newlines, after wrappers like `sudo`, `timeout 30`, `nice -n 10`, `setsid`, `unshare`/`nsenter`/`taskset`/`prlimit`/`numactl`/`chrt`/`setpriv`, `runuser -u USER`, `busybox`, `chpst -u app`, `softlimit -m N`, `flock /lock`, `chroot /jail`, `envdir /env`, `setlock /lock`, `xargs`, `eval`, `source`, `env KEY=val`). Does not rewrite arguments (`uv pip`) or longer words (`pipenv`). Literal only. Also available on plan/MCP replace and `batch_replace`.
+- **What it does:** Replaces only tokens in shell **command position** (start of line, after `&&` `|` `;` / newlines, after wrappers like `sudo`, `timeout 30`, `nice -n 10`, `setsid`, `unshare`/`nsenter`/`taskset`/`prlimit`/`numactl`/`chrt`/`setpriv`, `runuser -u USER`, `busybox`, `chpst -u app`, `softlimit -m N`, `flock /lock`, `chroot /jail`, `envdir /env`, `setlock /lock`, `xargs`, `eval`, `source`, `env KEY=val`, `cmd /c`, `pwsh -Command`). Does not rewrite arguments (`uv pip`, `cmd /c echo python`) or longer words (`pipenv`). Literal only. Also available on plan/MCP replace and `batch_replace`.
 - **Use when:** Migrating install tooling in shell scripts or agent-generated commands without breaking package names that embed the same substring.
 - **Prefer instead:** Ordinary replace or `word_boundary` for identifiers. Cannot combine with `regex`, `case_insensitive`, `word_boundary`, `fuzzy`, `nth`, multiline/whole-line, context anchors, or insert-before/after.
 
@@ -1555,11 +1555,15 @@ When rewriting package managers or CLI tools in scripts (`pip` → `uv`, `wget` 
 ```text
 # before
 sudo pip install foo
+cmd /c pip install foo
+pwsh -Command pip list
 uv pip list
 pipenv run test
 
 # after (command_position)
 sudo uv install foo
+cmd /c uv install foo
+pwsh -Command uv list
 uv pip list          # argument pip kept
 pipenv run test      # longer token kept
 ```

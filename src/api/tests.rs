@@ -7426,6 +7426,38 @@ fn replace_in_content_command_position_pip() {
 }
 
 #[test]
+fn replace_in_content_command_position_cmd_reparser() {
+    let r = replace_in_content(
+        "cmd /c python script.py\n",
+        "python",
+        "python3",
+        &ReplaceOptions {
+            command_position: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(r.match_count, 1);
+    assert_eq!(r.new_content, "cmd /c python3 script.py\n");
+
+    let err = replace_in_content(
+        "cmd /c echo python\n",
+        "python",
+        "python3",
+        &ReplaceOptions {
+            command_position: true,
+            require_change: true,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        crate::fallback::edit_error_kind(&err),
+        Some(EditErrorKind::NoMatch)
+    );
+}
+
+#[test]
 fn replace_in_content_command_position_timeout_and_nice() {
     let r = replace_in_content(
         "timeout 30 pip install x
