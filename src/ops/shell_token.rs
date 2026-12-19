@@ -791,6 +791,8 @@ fn peel_after_flag(rest: &str, opener: Option<char>) -> Option<&str> {
 ///
 /// The closer is the last byte of `left` (`pwsh.exe"`), not the byte before
 /// the basename. `Program Files` is one argv word only inside that pair.
+/// The basename is that whole word split on `\` and `/` only, so
+/// `"note pwsh.exe"` is not `pwsh.exe`.
 fn quoted_program_prefix<'a>(
     rest: &'a str,
     left: &'a str,
@@ -801,9 +803,11 @@ fn quoted_program_prefix<'a>(
         return None;
     }
     let inner = &left[..left.len() - 1];
-    let (tok_start, token) = last_shell_token(inner)?;
-    let shell = basename_shell(token)?;
-    if !possible.allows(shell) || tok_start == 0 {
+    // Start at the last token so a trailing non-token still fails closed.
+    // The exe check uses the quoted word, not this token: a space inside
+    // the quotes is part of one argv word.
+    let (tok_start, _) = last_shell_token(inner)?;
+    if tok_start == 0 {
         return None;
     }
     let bytes = inner.as_bytes();
@@ -811,6 +815,11 @@ fn quoted_program_prefix<'a>(
     while i > 0 {
         let b = bytes[i - 1];
         if b == closer {
+            let word = &inner[i..];
+            let shell = basename_shell(word)?;
+            if !possible.allows(shell) {
+                return None;
+            }
             return Some(&rest[..i - 1]);
         }
         if matches!(b, b'\n' | b'\r' | b'|' | b';' | b'&') || !b.is_ascii() {
@@ -1764,6 +1773,8 @@ mod tests {
             "powershell /k python\n",
             "echo \"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -Command python\n",
             "\"C:\\Program Files\\pwsh.exe -Command python\n",
+            "\"note pwsh.exe\" -Command python\n",
+            "sudo \"note pwsh.exe\" -Command python\n",
             "cmd /c /c python\n",
             "echo \"python\"\n",
         ];

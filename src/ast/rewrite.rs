@@ -1034,7 +1034,13 @@ fn rewrite_sig_generic(
     // -- Return type --
     if let Some(new_ret) = &edit.return_type {
         let ret_empty = new_ret.trim().is_empty();
-        if let Some(range) = return_replace_span(fn_node, lang, sig_end, source) {
+        if lang == Language::Swift {
+            if let Some(swift_edits) = swift_return_edits(fn_node, source, new_ret, ret_empty) {
+                edits.extend(swift_edits);
+            } else if !ret_empty {
+                edits.push(swift_return_insert(fn_node, source, new_ret));
+            }
+        } else if let Some(range) = return_replace_span(fn_node, lang, sig_end, source) {
             if ret_empty {
                 let trimmed_start = source[..range.start].trim_end().len();
                 edits.push((trimmed_start..range.end, String::new()));
@@ -1043,8 +1049,6 @@ fn rewrite_sig_generic(
             }
         } else if ret_empty {
             // Optional annotation already absent. C# empty return is rejected earlier.
-        } else if lang == Language::Swift {
-            edits.push(swift_return_insert(fn_node, source, new_ret));
         } else if lang == Language::CSharp {
             return Err(sig_invalid(format!(
                 "ast.rewrite_signature could not locate return_type for {lang}"
@@ -1194,6 +1198,79 @@ fn swift_parameter_span(fn_node: tree_sitter_lib::Node) -> Option<std::ops::Rang
     Some(open?..close?)
 }
 
+/// Replace or remove a Swift `->` production.
+///
+/// A comment between `->` and the type is not one range with both, so the
+/// arrow and the type are separate edits and the comment bytes stay.
+fn swift_return_edits(
+    fn_node: tree_sitter_lib::Node,
+    source: &str,
+    new_ret: &str,
+    remove: bool,
+) -> Option<Vec<(std::ops::Range<usize>, String)>> {
+    let mut cursor = fn_node.walk();
+    let children: Vec<_> = fn_node.children(&mut cursor).collect();
+    let arrow_idx = children.iter().position(|child| child.kind() == "->")?;
+    let arrow = children[arrow_idx];
+    let mut saw_type = false;
+    let mut skipped_comment = false;
+    let mut parts = Vec::new();
+    for child in children.iter().skip(arrow_idx + 1) {
+        let kind = child.kind();
+        if matches!(kind, "type_constraints" | "function_body") {
+            break;
+        }
+        if matches!(kind, "comment" | "multiline_comment") {
+            if saw_type {
+                break;
+            }
+            skipped_comment = true;
+            continue;
+        }
+        if kind == "!" && !saw_type {
+            break;
+        }
+        if kind != "parameter_modifiers" && kind != "!" {
+            saw_type = true;
+        }
+        parts.push(*child);
+        if kind == "!" {
+            break;
+        }
+    }
+    let replacement = if remove {
+        String::new()
+    } else {
+        new_ret.to_string()
+    };
+    let arrow_start = if remove {
+        source[..arrow.start_byte()].trim_end().len()
+    } else {
+        arrow.start_byte()
+    };
+    if parts.is_empty() {
+        return Some(vec![(arrow_start..arrow.end_byte(), replacement)]);
+    }
+    if !skipped_comment {
+        let end = parts.last()?.end_byte();
+        return Some(vec![(arrow_start..end, replacement)]);
+    }
+    let mut edits = vec![(arrow_start..arrow.end_byte(), replacement)];
+    for part in &parts {
+        let mut start = part.start_byte();
+        while start > arrow.end_byte() {
+            let prev = source.as_bytes()[start - 1];
+            if prev == b' ' || prev == b'\t' {
+                start -= 1;
+            } else {
+                break;
+            }
+        }
+        edits.push((start..part.end_byte(), String::new()));
+    }
+    Some(edits)
+}
+
 /// `->` through modifiers, the type, and an immediate `!`. Stops before a comment.
 fn swift_return_span(fn_node: tree_sitter_lib::Node) -> Option<std::ops::Range<usize>> {
     let mut cursor = fn_node.walk();
@@ -1253,7 +1330,10 @@ fn kotlin_return_span(fn_node: tree_sitter_lib::Node) -> Option<std::ops::Range<
         if child.start_byte() < params_end {
             continue;
         }
-        if matches!(child.kind(), "type_constraints" | "function_body") {
+        if matches!(
+            child.kind(),
+            "comment" | "multiline_comment" | "type_constraints" | "function_body"
+        ) {
             break;
         }
         if start.is_none() {
@@ -2863,6 +2943,20 @@ mod tests {
         assert!(out.contains("-> String"), "{out}");
         assert!(out.contains("/* keep */"), "{out}");
         assert!(out.contains("return 1"), "{out}");
+        assert!(!out.contains("Int"), "{out}");
+
+        let comment_before = "func process() -> /* keep */ Int { return 1 }\n";
+        let out = must_rewrite(
+            comment_before,
+            "process",
+            sig_edit(None, Some("-> String")),
+            Language::Swift,
+        );
+        assert!(
+            out.contains("func process() -> String /* keep */ { return 1 }"),
+            "{out}"
+        );
+        assert!(!out.contains("Int"), "{out}");
 
         let protocol = "protocol P {\n    func process(x: Int) -> Int\n}\n";
         let out = must_rewrite(
@@ -2944,6 +3038,19 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("return x"), "{out}");
+
+        let commented = "fun process(): Int /* keep */ { return x }\n";
+        let out = must_rewrite(
+            commented,
+            "process",
+            sig_edit(None, Some(": String")),
+            Language::Kotlin,
+        );
+        assert!(
+            out.contains("fun process(): String /* keep */ { return x }"),
+            "{out}"
+        );
+        assert!(!out.contains("Int"), "{out}");
         let err = try_rewrite_function_signature(
             src,
             "process",
@@ -3071,6 +3178,37 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("return_type"), "{err}");
         assert!(crate::exit::is_invalid_input(&err), "{err}");
+    }
+
+    #[test]
+    fn rewrite_kotlin_and_php_insert_absent_return() {
+        let kotlin = "fun process() {\n    return x\n}\n";
+        let out = must_rewrite(
+            kotlin,
+            "process",
+            sig_edit(None, Some(": List<Int>")),
+            Language::Kotlin,
+        );
+        assert!(
+            out.contains("fun process() : List<Int> {"),
+            "space between ) and colon: {out}"
+        );
+        assert!(out.contains("    return x\n"), "{out}");
+        assert!(!out.contains("List<Int>{"), "{out}");
+
+        let php = "<?php\nfunction process($x) {\n    return $x;\n}\n";
+        let out = must_rewrite(
+            php,
+            "process",
+            sig_edit(None, Some(": array")),
+            Language::Php,
+        );
+        assert!(
+            out.contains("function process($x) : array {"),
+            "space between ) and colon: {out}"
+        );
+        assert!(out.contains("    return $x;\n"), "{out}");
+        assert!(!out.contains("array{"), "{out}");
     }
 
     #[test]
