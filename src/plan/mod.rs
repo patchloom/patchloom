@@ -133,7 +133,10 @@ impl VerifyCheck {
                     "attr" => attr = Some(v.trim().to_string()),
                     other => {
                         return Err(anyhow::Error::new(crate::exit::InvalidInputError {
-                            msg: format!("unknown verify key: {other}"),
+                            msg: format!(
+                                "unknown verify key: {other}; allowed: kind, attr, \
+                                 unique_names, no_orphans"
+                            ),
                         }));
                     }
                 }

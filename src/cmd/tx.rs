@@ -20,18 +20,35 @@ use std::path::{Path, PathBuf};
 /// must map exit to [`exit::FAILURE`] (#1651).
 fn emit_output_json(output: &TxOutput, compact: bool) -> bool {
     #[cfg(test)]
-    JSON_EMIT_COUNT.with(|c| c.set(c.get() + 1));
+    {
+        JSON_EMIT_COUNT.with(|c| c.set(c.get() + 1));
+        LAST_JSON_ERROR.with(|c| {
+            *c.borrow_mut() = match (&output.error_kind, &output.error) {
+                (Some(kind), Some(text)) => Some((kind.clone(), text.clone())),
+                (Some(kind), None) => Some((kind.clone(), String::new())),
+                (None, _) => None,
+            };
+        });
+    }
     crate::json_emit::print_structured(output, compact)
 }
 
 #[cfg(test)]
 thread_local! {
     static JSON_EMIT_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LAST_JSON_ERROR: std::cell::RefCell<Option<(String, String)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
 fn take_json_emit_count() -> usize {
     JSON_EMIT_COUNT.with(|c| c.replace(0))
+}
+
+#[cfg(test)]
+#[cfg_attr(not(feature = "ast"), allow(dead_code))]
+fn take_last_json_error() -> Option<(String, String)> {
+    LAST_JSON_ERROR.with(|c| c.borrow_mut().take())
 }
 
 fn emit_error_json(
@@ -546,13 +563,17 @@ pub(crate) fn run_parsed_plan(
                     }
                 }
                 Err(e) => {
+                    let (kind, code) = match exit::classify_typed_error(&e) {
+                        Some((k, c)) => (k, c),
+                        None => ("parse_error", exit::PARSE_ERROR),
+                    };
                     let msg = format!("invalid --verify spec '{raw}': {e}");
                     if structured {
-                        let ok = emit_error_json("parse_error", &msg, None, compact);
-                        return Ok(exit_after_emit(ok, exit::PARSE_ERROR));
+                        let ok = emit_error_json(kind, &msg, None, compact);
+                        return Ok(exit_after_emit(ok, code));
                     }
                     eprintln!("tx: {msg}");
-                    return Ok(exit::PARSE_ERROR);
+                    return Ok(code);
                 }
             }
         }

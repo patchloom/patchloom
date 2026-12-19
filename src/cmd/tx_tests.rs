@@ -786,6 +786,46 @@ mod error_handling {
         assert_eq!(code, exit::PARSE_ERROR);
     }
 
+    /// `--verify foo=bar` is a key typo: invalid_input, not parse_error.
+    #[test]
+    #[cfg(feature = "ast")]
+    fn verify_key_typo_is_invalid_input() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+        let plan_file = dir.path().join("plan.json");
+        fs::write(
+            &plan_file,
+            r#"{"operations":[{"op":"replace","path":"a.txt","old":"hello","new":"hi"}]}"#,
+        )
+        .unwrap();
+        let args = TxArgs {
+            plan: plan_file.to_str().unwrap().to_string(),
+            plan_format: None,
+            no_strict: false,
+            verify: vec!["foo=bar".into()],
+            write: Default::default(),
+        };
+        let mut global = GlobalFlags::test_with_cwd(dir.path());
+        global.json = true;
+        let _ = take_last_json_error();
+        let code = run(args, &global).unwrap();
+        assert_eq!(
+            code,
+            exit::FAILURE,
+            "--verify key typo must be invalid_input, not parse_error"
+        );
+        let (kind, err) = take_last_json_error().expect("json error envelope");
+        assert_eq!(kind, "invalid_input", "{err}");
+        assert!(
+            err.contains("unknown verify key") && err.contains("attr"),
+            "{err}"
+        );
+        assert!(
+            err.contains("kind") && err.contains("unique_names") && err.contains("no_orphans"),
+            "{err}"
+        );
+    }
+
     #[test]
     fn replace_requires_replacement_mode() {
         let plan_json = serde_json::json!({

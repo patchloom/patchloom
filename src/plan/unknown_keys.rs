@@ -117,7 +117,10 @@ fn unknown_in_array(
         };
         for key in obj.keys() {
             if !known.contains(&key.as_str()) {
-                return Some(format!("unknown {label} key '{key}' in {label}[{i}]"));
+                let allowed = known.join(", ");
+                return Some(format!(
+                    "unknown {label} key '{key}' in {label}[{i}]; allowed: {allowed}"
+                ));
             }
         }
     }

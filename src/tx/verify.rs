@@ -998,7 +998,18 @@ mod tests {
     #[test]
     #[cfg(feature = "cli")]
     fn parse_verify_unknown_key_errors() {
-        VerifyCheck::parse("foo=bar").expect_err("expected error");
+        let err = VerifyCheck::parse("foo=bar").expect_err("expected error");
+        let msg = err.to_string();
+        assert!(msg.contains("unknown verify key: foo"), "{msg}");
+        assert!(msg.contains("kind"), "{msg}");
+        assert!(msg.contains("attr"), "{msg}");
+        assert!(msg.contains("unique_names"), "{msg}");
+        assert!(msg.contains("no_orphans"), "{msg}");
+        assert_eq!(
+            crate::exit::classify_typed_error(&err),
+            Some(("invalid_input", crate::exit::FAILURE)),
+            "{err:?}"
+        );
     }
 
     #[test]
