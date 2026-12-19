@@ -205,8 +205,12 @@ pub struct ReplaceArgs {
     /// File containing the symbol.
     pub path: String,
 
-    /// Symbol name to scope the replacement to.
-    pub symbol: String,
+    /// Symbol name. Omit it when `--kind` covers the whole file.
+    pub symbol: Option<String>,
+
+    /// Tree-sitter node type (`line_comment`). Only those nodes are edited.
+    #[arg(long)]
+    pub kind: Option<String>,
 
     /// Text or regex pattern to find.
     #[arg(long)]
@@ -246,7 +250,7 @@ struct AstReplaceOutput {
 pub(super) fn run_replace(args: ReplaceArgs, global: &GlobalFlags) -> anyhow::Result<u8> {
     crate::verbose!(
         "ast replace: symbol={}, from={}, regex={}",
-        args.symbol,
+        args.symbol.as_deref().unwrap_or(""),
         args.old,
         args.regex
     );
@@ -268,16 +272,24 @@ pub(super) fn run_replace(args: ReplaceArgs, global: &GlobalFlags) -> anyhow::Re
         let _ = parse_lang_hint(s)?;
     }
 
+    let symbol = args.symbol.clone().unwrap_or_default();
+    let kind = args.kind.clone().filter(|k| !k.is_empty());
+    if symbol.is_empty() && kind.is_none() {
+        let msg = "ast replace needs a symbol or --kind";
+        global.emit_error_json_kind(Some("invalid_input"), msg)?;
+        return Ok(exit::FAILURE);
+    }
     let op = Operation::AstReplace {
         path: args.path.clone(),
-        symbol: args.symbol.clone(),
+        symbol,
         old: args.old.clone(),
         new_text: args.new_text.clone(),
         regex: args.regex,
         lang: args.lang.clone(),
+        kind,
     };
 
-    let symbol = args.symbol.clone();
+    let symbol = args.symbol.clone().unwrap_or_default();
     let check_msg = format!("would replace in symbol '{symbol}' in {}", args.path);
     let apply_msg = format!("replaced in symbol '{symbol}' in {}", args.path);
 

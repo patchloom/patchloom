@@ -635,6 +635,9 @@ pub(crate) struct AstReplaceParams {
     pub regex: bool,
     /// Language hint.
     pub lang: Option<String>,
+    /// Tree-sitter node type. An empty symbol covers the whole file.
+    #[serde(default)]
+    pub kind: Option<String>,
 }
 
 #[cfg(feature = "ast")]

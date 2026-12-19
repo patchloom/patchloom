@@ -1363,6 +1363,7 @@ pub(super) fn handle_ast_replace(
         new_text: p.new_text,
         regex: p.regex,
         lang: p.lang,
+        kind: p.kind,
     };
     svc.run_one_op(op, None)
 }

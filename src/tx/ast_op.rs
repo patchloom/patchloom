@@ -274,14 +274,36 @@ pub(crate) fn execute_ast_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::Re
             new_text,
             regex,
             lang,
+            kind,
         } => {
             let abs = stage_path(tx, path)?;
             let content = read_file_content(tx.pending, tx.existed_before, &abs)?.to_string();
             let lang_val = resolve_op_lang(lang.as_deref(), &abs)?;
-            let symbols = tx.extract_symbols_cached(&abs, &content, lang_val)?;
-            let result = crate::ast::replace::replace_in_symbol_from_symbols(
-                &content, &symbols, symbol, old, new_text, *regex, lang_val,
-            )?;
+            let result = if let Some(kind) = kind.as_deref().filter(|k| !k.is_empty()) {
+                let symbol_name = if symbol.is_empty() {
+                    None
+                } else {
+                    Some(symbol.as_str())
+                };
+                crate::ast::replace::replace_in_node_kind(
+                    &content,
+                    symbol_name,
+                    kind,
+                    old,
+                    new_text,
+                    *regex,
+                    lang_val,
+                )?
+            } else if symbol.is_empty() {
+                return Err(anyhow::Error::new(crate::exit::InvalidInputError {
+                    msg: "ast replace needs a symbol or a kind".into(),
+                }));
+            } else {
+                let symbols = tx.extract_symbols_cached(&abs, &content, lang_val)?;
+                crate::ast::replace::replace_in_symbol_from_symbols(
+                    &content, &symbols, symbol, old, new_text, *regex, lang_val,
+                )?
+            };
             match result {
                 Some(r) if r.replacements > 0 => {
                     tx.write_file(&abs, r.content);
@@ -1198,6 +1220,7 @@ mod tests {
                     new_text: "xx".into(),
                     regex: false,
                     lang: None,
+                    kind: None,
                 },
                 crate::plan::Operation::AstReplace {
                     path: "lib.rs".into(),
@@ -1206,6 +1229,7 @@ mod tests {
                     new_text: "yy".into(),
                     regex: false,
                     lang: None,
+                    kind: None,
                 },
             ],
             write_policy: None,

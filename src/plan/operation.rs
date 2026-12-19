@@ -412,6 +412,9 @@ pub enum Operation {
         /// Language hint (e.g. "rust", "go"). Overrides extension-based detection.
         #[serde(default)]
         lang: Option<String>,
+        /// Tree-sitter node type. Empty symbol means the whole file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
     },
     /// Replace a whole symbol span (including leading docs and attributes).
     #[cfg(feature = "ast")]

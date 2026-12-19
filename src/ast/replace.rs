@@ -144,6 +144,182 @@ pub(crate) fn replace_in_symbol_from_symbols(
     }))
 }
 
+/// Replace `from` with `to` only inside nodes of tree-sitter kind `kind`.
+///
+/// `symbol_name` limits the walk to that symbol. `None` covers the file.
+/// Other node kinds are not changed. An ancestor of the same kind wins,
+/// so a nested node is not replaced twice.
+pub fn replace_in_node_kind(
+    source: &str,
+    symbol_name: Option<&str>,
+    kind: &str,
+    from: &str,
+    to: &str,
+    regex: bool,
+    lang: Language,
+) -> anyhow::Result<Option<ScopedReplaceResult>> {
+    if from.is_empty() {
+        return Err(anyhow::Error::new(crate::exit::InvalidInputError {
+            msg: "ast replace pattern must not be empty".into(),
+        }));
+    }
+    if kind.is_empty() {
+        return Err(anyhow::Error::new(crate::exit::InvalidInputError {
+            msg: "ast replace kind must not be empty".into(),
+        }));
+    }
+    let (tree, _) = match super::try_parse_source(source, lang) {
+        Ok(parsed) => parsed,
+        Err(crate::ast::ParseFailure::DeadlineExceeded) => {
+            return Err(crate::exit::ParseTimeoutError {
+                msg: format!("parse deadline exceeded for {lang}"),
+            }
+            .into());
+        }
+        Err(crate::ast::ParseFailure::NoGrammar) => return Ok(None),
+    };
+    let window = if let Some(name) = symbol_name.filter(|n| !n.is_empty()) {
+        let symbols = super::symbols::extract_symbols_from_tree(&tree, source, lang);
+        let Some(sym) = find_symbol(&symbols, name) else {
+            return Ok(None);
+        };
+        Some((
+            inclusive_line_bytes(source, sym.start_line, sym.end_line),
+            sym.start_line,
+            sym.end_line,
+        ))
+    } else {
+        None
+    };
+    let byte_window = window.map(|(span, _, _)| span);
+    let mut spans = Vec::new();
+    collect_kind_spans(tree.root_node(), kind, byte_window, &mut spans);
+    let (start_line, end_line) = window.map_or_else(
+        || (1, source.lines().count().max(1)),
+        |(_, start, end)| (start, end),
+    );
+    if spans.is_empty() {
+        return Ok(Some(ScopedReplaceResult {
+            content: source.to_string(),
+            replacements: 0,
+            start_line,
+            end_line,
+        }));
+    }
+    let mut content = source.to_string();
+    let mut replacements = 0usize;
+    for (start, end) in spans.into_iter().rev() {
+        let (new_slice, count) = replace_within(&content[start..end], from, to, regex)?;
+        if count == 0 {
+            continue;
+        }
+        content.replace_range(start..end, &new_slice);
+        replacements += count;
+    }
+    Ok(Some(ScopedReplaceResult {
+        content,
+        replacements,
+        start_line,
+        end_line,
+    }))
+}
+
+fn inclusive_line_bytes(source: &str, start_line: usize, end_line: usize) -> (usize, usize) {
+    let bytes = source.as_bytes();
+    let mut line = 1usize;
+    let mut i = 0usize;
+    while i < bytes.len() && line < start_line {
+        if bytes[i] == b'\n' {
+            line += 1;
+        }
+        i += 1;
+    }
+    let start = i;
+    let mut end = source.len();
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            if line >= end_line {
+                end = i + 1;
+                break;
+            }
+            line += 1;
+        }
+        i += 1;
+    }
+    (start, end)
+}
+
+fn collect_kind_spans(
+    node: tree_sitter_lib::Node<'_>,
+    kind: &str,
+    window: Option<(usize, usize)>,
+    out: &mut Vec<(usize, usize)>,
+) {
+    let start = node.start_byte();
+    let end = node.end_byte();
+    if let Some((lo, hi)) = window {
+        if end <= lo || start >= hi {
+            return;
+        }
+        if start < lo || end > hi {
+            let mut cursor = node.walk();
+            if cursor.goto_first_child() {
+                loop {
+                    collect_kind_spans(cursor.node(), kind, window, out);
+                    if !cursor.goto_next_sibling() {
+                        break;
+                    }
+                }
+            }
+            return;
+        }
+    }
+    if node.kind() == kind {
+        out.push((start, end));
+        return;
+    }
+    let mut cursor = node.walk();
+    if cursor.goto_first_child() {
+        loop {
+            collect_kind_spans(cursor.node(), kind, window, out);
+            if !cursor.goto_next_sibling() {
+                break;
+            }
+        }
+    }
+}
+
+fn replace_within(
+    text: &str,
+    from: &str,
+    to: &str,
+    regex: bool,
+) -> anyhow::Result<(String, usize)> {
+    if regex {
+        let re = crate::bounded_regex_build(crate::bounded_regex_builder(from).multi_line(true))?;
+        let body_len = text.len();
+        let count = re
+            .find_iter(text)
+            .filter(|m| !(m.start() == body_len && m.end() == body_len))
+            .count();
+        let new = re
+            .replace_all(text, |caps: &regex::Captures| {
+                if let Some(m) = caps.get(0)
+                    && m.start() == body_len
+                    && m.end() == body_len
+                {
+                    return String::new();
+                }
+                let mut expanded = String::new();
+                caps.expand(to, &mut expanded);
+                expanded
+            })
+            .into_owned();
+        return Ok((new, count));
+    }
+    Ok((text.replace(from, to), text.matches(from).count()))
+}
+
 /// Replace text within a symbol in a file.
 pub fn replace_in_symbol_file(
     path: &Path,
@@ -329,6 +505,95 @@ fn delete_symbol_span(source: &str, span: ResolvedSymbolSpan<'_>) -> anyhow::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replace_kind_comment_leaves_the_string() {
+        let source = "fn f() {\n    let s = \"foo\";\n    // foo\n}\n";
+        let out = replace_in_node_kind(
+            source,
+            None,
+            "line_comment",
+            "foo",
+            "bar",
+            false,
+            Language::Rust,
+        )
+        .unwrap()
+        .expect("parsed");
+        assert!(out.replacements >= 1);
+        assert!(out.content.contains("\"foo\""));
+        assert!(out.content.contains("// bar"));
+        assert!(!out.content.contains("// foo"));
+    }
+
+    #[test]
+    fn replace_kind_string_leaves_the_comment() {
+        let source = "fn f() {\n    let s = \"foo\";\n    // foo\n}\n";
+        let out = replace_in_node_kind(
+            source,
+            None,
+            "string_literal",
+            "foo",
+            "bar",
+            false,
+            Language::Rust,
+        )
+        .unwrap()
+        .expect("parsed");
+        assert!(out.content.contains("\"bar\""));
+        assert!(out.content.contains("// foo"));
+    }
+
+    #[test]
+    fn replace_kind_missing_is_no_match() {
+        let source = "fn f() {\n    let s = \"foo\";\n}\n";
+        let out = replace_in_node_kind(
+            source,
+            None,
+            "not_a_node",
+            "foo",
+            "bar",
+            false,
+            Language::Rust,
+        )
+        .unwrap()
+        .expect("parsed");
+        assert_eq!(out.replacements, 0);
+        assert_eq!(out.content, source);
+    }
+
+    #[test]
+    fn replace_kind_empty_pattern_is_invalid_input() {
+        let err = replace_in_node_kind(
+            "fn f() {}\n",
+            None,
+            "line_comment",
+            "",
+            "x",
+            false,
+            Language::Rust,
+        )
+        .expect_err("empty from");
+        assert!(crate::exit::is_invalid_input(&err));
+    }
+
+    #[test]
+    fn replace_kind_inside_symbol_only() {
+        let source = "fn f() {\n    // foo\n}\nfn g() {\n    // foo\n}\n";
+        let out = replace_in_node_kind(
+            source,
+            Some("f"),
+            "line_comment",
+            "foo",
+            "bar",
+            false,
+            Language::Rust,
+        )
+        .unwrap()
+        .expect("parsed");
+        assert!(out.content.contains("fn f() {\n    // bar\n}"));
+        assert!(out.content.contains("fn g() {\n    // foo\n}"));
+    }
 
     #[test]
     fn replace_empty_pattern_is_invalid_input() {
