@@ -115,7 +115,6 @@ pub enum VerifyCheck {
 }
 
 impl VerifyCheck {
-    /// Parse a CLI `--verify` value like `kind=function,attr=test` or `unique_names`.
     #[cfg(feature = "cli")]
     pub fn parse(s: &str) -> anyhow::Result<Self> {
         if s == "unique_names" || s == "no_orphans" {
@@ -134,14 +133,12 @@ impl VerifyCheck {
                     other => {
                         return Err(anyhow::Error::new(crate::exit::InvalidInputError {
                             msg: format!(
-                                "unknown verify key: {other}; allowed: kind, attr, \
-                                 unique_names, no_orphans"
+                                "unknown verify key: {other}; allowed: kind, attr, unique_names, no_orphans"
                             ),
                         }));
                     }
                 }
             } else {
-                // Bare word like "function" treated as kind
                 kind = Some(part.to_string());
             }
         }
