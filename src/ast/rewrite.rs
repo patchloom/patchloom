@@ -1392,18 +1392,20 @@ fn kotlin_return_edits(
         let end = parts.last()?.end_byte();
         return Some(vec![(colon_start..end, replacement)]);
     }
-    let mut edits = vec![(colon_start..colon.end_byte(), replacement)];
-    for part in &parts {
-        let mut start = part.start_byte();
-        while start > colon.end_byte() {
-            let prev = source.as_bytes()[start - 1];
-            if prev == b' ' || prev == b'\t' {
-                start -= 1;
-            } else {
-                break;
-            }
+    if remove {
+        let mut edits = vec![(colon_start..colon.end_byte(), String::new())];
+        for part in &parts {
+            edits.push((part.start_byte()..part.end_byte(), String::new()));
         }
-        edits.push((start..part.end_byte(), String::new()));
+        return Some(edits);
+    }
+    // The colon and the comment stay. Only the type node changes, so
+    // `/* keep */` remains between `:` and the new type.
+    let type_text = new_ret.trim().trim_start_matches(':').trim().to_string();
+    let type_node = parts.last()?;
+    let mut edits = vec![(type_node.start_byte()..type_node.end_byte(), type_text)];
+    for part in &parts[..parts.len() - 1] {
+        edits.push((part.start_byte()..part.end_byte(), String::new()));
     }
     Some(edits)
 }
@@ -3133,10 +3135,11 @@ mod tests {
             sig_edit(None, Some(": String")),
             Language::Kotlin,
         );
-        assert!(out.contains("/* keep */"), "{out}");
-        assert!(out.contains(": String"), "{out}");
-        assert!(out.contains("return x"), "{out}");
-        assert!(!out.contains("Int"), "{out}");
+        assert_eq!(out, "fun process(): /* keep */ String { return x }\n");
+        assert!(
+            !out.contains("{ return x } /* keep */"),
+            "comment must stay between : and String, not after the body: {out}"
+        );
 
         let line_gap = "fun process(): // keep\n    Int { return x }\n";
         let out = must_rewrite(
@@ -3145,10 +3148,7 @@ mod tests {
             sig_edit(None, Some(": String")),
             Language::Kotlin,
         );
-        assert!(out.contains("// keep"), "{out}");
-        assert!(out.contains(": String"), "{out}");
-        assert!(out.contains("return x"), "{out}");
-        assert!(!out.contains("Int"), "{out}");
+        assert_eq!(out, "fun process(): // keep\n    String { return x }\n");
         let err = try_rewrite_function_signature(
             src,
             "process",
