@@ -683,6 +683,7 @@ mod basic {
                     new_text: "b".into(),
                     regex: false,
                     lang: None,
+                    kind: None,
                 },
             ));
             ops.push((

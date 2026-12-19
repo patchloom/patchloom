@@ -396,7 +396,8 @@ fn parse_line_at(
                 old: peel_owned(&args[2], &["old", "from"]),
                 new_text: peel_owned(&args[3], &["new", "to", "new_text"]),
                 regex: false,
-                lang: None
+                lang: None,
+                kind: None,
             })
         }
         #[cfg(feature = "ast")]
