@@ -125,7 +125,7 @@ tree-sitter-c = { version = "0.24", optional = true }
 tree-sitter-cpp = { version = "0.23", optional = true }
 tree-sitter-java = { version = "0.23", optional = true }
 tree-sitter-ruby = { version = "0.23", optional = true }
-tree-sitter-c-sharp = { version = "0.24", optional = true }
+tree-sitter-c-sharp = { version = "0.25", optional = true }
 tree-sitter-swift = { version = "0.7", optional = true }
 tree-sitter-kotlin-sg = { version = "0.4", optional = true }
 tree-sitter-php = { version = "0.25", optional = true }
