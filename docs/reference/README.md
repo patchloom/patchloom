@@ -1436,7 +1436,7 @@ The operations below are the building blocks inside `operations`.
 - **Use when:** Changing parameter lists, visibility, or return types without a brittle line scan (LLM agent hosts and embedders).
 - **Failure behavior:** Missing function name exits 3 (`no_matches`) with the function name in the error; JSON plans report `error_kind: "no_matches"`.
 - **Visibility:** On Java, `visibility` replaces only `public`, `protected`, or `private`. `static`, `final`, and annotations stay. When there is no access keyword, the new visibility is inserted at the start of the signature.
-- **Return type:** On C and C++, the span includes qualified names, `auto`, `decltype`, and a preceding type qualifier such as `const` when only whitespace separates it from the type.
+- **Return type:** On C and C++, the span includes qualified names, `auto`, `decltype`, and a preceding type qualifier such as `const` when only whitespace separates it from the type. Swift takes `-> Int` (the arrow is part of the text). Kotlin and PHP take `: Int` or `: string` (the colon is part of the text). C# takes the type only, such as `Task<string>`, placed before the name; an empty C# return is `invalid_input`. Ruby can replace parameters and has no return type. Shell parameters and return types, a Ruby return type, visibility on these languages, and HTML or CSS stay `invalid_input` and do not write.
 - **Related:** `ast.replace`, `ast.rename`
 
 <!-- ref:tx-op:ast.insert -->

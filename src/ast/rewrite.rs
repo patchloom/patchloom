@@ -206,7 +206,7 @@ pub(crate) fn function_span_in_tree(
 ) -> Option<FunctionSpan> {
     let root = tree.root_node();
 
-    let fn_node = find_function_node(root, source, function_name)?;
+    let fn_node = find_function_node(root, source, function_name, false)?;
 
     let start = fn_node.start_byte();
     let end = fn_node.end_byte();
@@ -232,12 +232,16 @@ pub(crate) fn function_span_in_tree(
 
 /// Node kinds that represent function/method definitions per language.
 const FUNCTION_NODE_KINDS: &[&str] = &[
-    "function_item",           // Rust
-    "function_definition",     // Python, C, C++
-    "function_declaration",    // TypeScript, JavaScript, Go
-    "method_declaration",      // Go, Java
-    "method_definition",       // TypeScript, JavaScript
-    "constructor_declaration", // Java
+    "function_item",                 // Rust
+    "function_definition",           // Python, C, C++, PHP
+    "function_declaration",          // TypeScript, JavaScript, Go, Swift, Kotlin
+    "protocol_function_declaration", // Swift protocol requirement
+    "method_declaration",            // Go, Java, PHP, C#
+    "method_definition",             // TypeScript, JavaScript
+    "method",                        // Ruby; C# anonymous token has no name and is skipped
+    "singleton_method",              // Ruby
+    "local_function_statement",      // C#
+    "constructor_declaration",       // Java and C#
 ];
 
 /// Node kinds that represent a function body (block of code).
@@ -252,13 +256,17 @@ pub(crate) fn find_function_node<'a>(
     node: tree_sitter_lib::Node<'a>,
     source: &str,
     name: &str,
+    skip_constructors: bool,
 ) -> Option<tree_sitter_lib::Node<'a>> {
-    if FUNCTION_NODE_KINDS.contains(&node.kind()) && function_node_has_name(node, source, name) {
+    if FUNCTION_NODE_KINDS.contains(&node.kind())
+        && function_node_has_name(node, source, name)
+        && !(skip_constructors && node.kind() == "constructor_declaration")
+    {
         return Some(node);
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        if let Some(found) = find_function_node(child, source, name) {
+        if let Some(found) = find_function_node(child, source, name, skip_constructors) {
             return Some(found);
         }
     }
@@ -271,6 +279,11 @@ pub(crate) fn find_function_node<'a>(
 /// 1. Direct identifier child (Rust, Python, Go, TypeScript, Java)
 /// 2. Name nested inside a declarator child (C, C++)
 fn function_node_has_name(node: tree_sitter_lib::Node, source: &str, name: &str) -> bool {
+    // Field `name` is the function, not an earlier receiver (`def obj.bar`).
+    // Do not fall through: Swift's return type is a later sibling also named `name`.
+    if let Some(name_node) = node.child_by_field_name("name") {
+        return name_node.utf8_text(source.as_bytes()).ok() == Some(name);
+    }
     // Strategy 1: direct identifier child
     let name_kinds = &[
         "identifier",
@@ -278,6 +291,7 @@ fn function_node_has_name(node: tree_sitter_lib::Node, source: &str, name: &str)
         "property_identifier",
         "field_identifier",
         "word",
+        "simple_identifier",
     ];
     if child_text_by_kinds(node, name_kinds, source) == Some(name) {
         return true;
@@ -350,9 +364,17 @@ fn qualified_identifier_has_name(
 /// Scans children for known body node kinds, returning the start byte of the
 /// body. For Python, the body is the indented `block` after the colon.
 fn find_body_start(fn_node: tree_sitter_lib::Node) -> Option<usize> {
+    if let Some(body) = fn_node.child_by_field_name("body") {
+        return Some(body.start_byte());
+    }
     let mut cursor = fn_node.walk();
     for child in fn_node.children(&mut cursor) {
-        if BODY_NODE_KINDS.contains(&child.kind()) {
+        if BODY_NODE_KINDS.contains(&child.kind())
+            || matches!(
+                child.kind(),
+                "function_body" | "body_statement" | "arrow_expression_clause"
+            )
+        {
             return Some(child.start_byte());
         }
     }
@@ -656,7 +678,19 @@ pub fn signature_rewrite_caps(lang: Language) -> SigRewriteCaps {
         },
         Language::CSharp | Language::Php => SigRewriteCaps {
             parameters: true,
+            return_type: true,
+            visibility: false,
+            generics: false,
+        },
+        Language::Ruby => SigRewriteCaps {
+            parameters: true,
             return_type: false,
+            visibility: false,
+            generics: false,
+        },
+        Language::Swift | Language::Kotlin => SigRewriteCaps {
+            parameters: true,
+            return_type: true,
             visibility: false,
             generics: false,
         },
@@ -667,6 +701,59 @@ pub fn signature_rewrite_caps(lang: Language) -> SigRewriteCaps {
             generics: false,
         },
     }
+}
+
+/// String checks shared by the library helper and the plan path.
+/// A refused field returns before any parse.
+pub(crate) fn reject_sig_edit_strings(
+    lang: Language,
+    edit: &FunctionSigEdit,
+) -> anyhow::Result<()> {
+    if let Some(params) = edit.parameters.as_deref() {
+        reject_empty_parameters(params)?;
+    }
+    if let Some(vis) = edit.visibility.as_deref() {
+        reject_whitespace_only_visibility(vis)?;
+    }
+    reject_unsupported_sig_edit(lang, edit)?;
+    if let Some(ret) = edit.return_type.as_deref() {
+        reject_return_shape(lang, ret)?;
+    }
+    Ok(())
+}
+
+fn reject_return_shape(lang: Language, ret: &str) -> anyhow::Result<()> {
+    let trimmed = ret.trim();
+    if trimmed.is_empty() {
+        if lang == Language::CSharp {
+            return Err(sig_invalid(format!(
+                "ast.rewrite_signature return_type for {lang} is required"
+            )));
+        }
+        return Ok(());
+    }
+    let ok = match lang {
+        Language::Swift => trimmed.starts_with("->"),
+        Language::Kotlin | Language::Php => trimmed.starts_with(':'),
+        Language::CSharp => !trimmed.starts_with("->") && !trimmed.starts_with(':'),
+        _ => true,
+    };
+    if ok {
+        return Ok(());
+    }
+    let detail = match lang {
+        Language::CSharp => "must be the type, with no -> or : prefix",
+        Language::Swift => "must start with \"->\"",
+        Language::Kotlin | Language::Php => "must start with ':'",
+        _ => "is not valid",
+    };
+    Err(sig_invalid(format!(
+        "ast.rewrite_signature return_type for {lang} {detail}"
+    )))
+}
+
+fn sig_invalid(msg: String) -> anyhow::Error {
+    anyhow::Error::new(crate::exit::InvalidInputError { msg })
 }
 
 fn reject_unsupported_sig_edit(lang: Language, edit: &FunctionSigEdit) -> anyhow::Result<()> {
@@ -706,6 +793,10 @@ fn reject_unsupported_sig_edit(lang: Language, edit: &FunctionSigEdit) -> anyhow
 /// - TypeScript: `": Promise<Response>"` (the `: ` prefix is part of the value)
 /// - Go: `"error"` or `"(*Response, error)"` (no prefix)
 /// - Java: `"Response"` (placed before the method name)
+/// - Swift: `"-> Int"` (arrow included). Ruby has parameters and no return type.
+/// - Kotlin and PHP: `": Int"` / `": string"` (colon included)
+/// - C#: `"Task<string>"` (the type only, before the name)
+/// - Shell has neither parameters nor a return type.
 ///
 /// Plan op `ast.rewrite_signature`, library `api::ast_rewrite_signature`, and MCP
 /// `ast_rewrite_signature` wrap this helper for on-disk / agent use (#1459).
@@ -763,13 +854,7 @@ pub(crate) fn try_rewrite_function_signature(
     edit: &FunctionSigEdit,
     lang: Language,
 ) -> anyhow::Result<Option<String>> {
-    if let Some(params) = edit.parameters.as_deref() {
-        reject_empty_parameters(params)?;
-    }
-    if let Some(vis) = edit.visibility.as_deref() {
-        reject_whitespace_only_visibility(vis)?;
-    }
-    reject_unsupported_sig_edit(lang, edit)?;
+    reject_sig_edit_strings(lang, edit)?;
     try_rewrite_function_signature_in_tree(source, None, old_name, edit, lang)
 }
 
@@ -781,13 +866,7 @@ pub(crate) fn try_rewrite_function_signature_in_tree(
     edit: &FunctionSigEdit,
     lang: Language,
 ) -> anyhow::Result<Option<String>> {
-    if let Some(params) = edit.parameters.as_deref() {
-        reject_empty_parameters(params)?;
-    }
-    if let Some(vis) = edit.visibility.as_deref() {
-        reject_whitespace_only_visibility(vis)?;
-    }
-    reject_unsupported_sig_edit(lang, edit)?;
+    reject_sig_edit_strings(lang, edit)?;
     if lang == Language::Rust {
         return rewrite_rust_sig(source, tree, old_name, edit);
     }
@@ -874,9 +953,11 @@ fn rewrite_rust_sig(
 
 /// Node kinds that represent function parameters across languages.
 const PARAM_NODE_KINDS: &[&str] = &[
-    "parameters",        // Rust, Python
-    "formal_parameters", // TypeScript, JavaScript, Java
-    "parameter_list",    // Go, C, C++
+    "parameters",                // Rust, Python
+    "formal_parameters",         // TypeScript, JavaScript, Java, PHP
+    "parameter_list",            // Go, C, C++, C#
+    "method_parameters",         // Ruby
+    "function_value_parameters", // Kotlin
 ];
 
 /// Generic multi-language rewrite: surgical node replacement within the
@@ -901,7 +982,8 @@ fn rewrite_sig_generic(
         &owned
     };
     let root = tree.root_node();
-    let Some(fn_node) = find_function_node(root, source, old_name) else {
+    let skip_constructors = edit.return_type.is_some();
+    let Some(fn_node) = find_function_node(root, source, old_name, skip_constructors) else {
         return Ok(None);
     };
     let sig_end = find_body_start(fn_node).unwrap_or(fn_node.end_byte());
@@ -932,43 +1014,46 @@ fn rewrite_sig_generic(
 
     // -- Parameters --
     if let Some(new_params) = &edit.parameters {
-        // For Go methods, skip the receiver parameter_list (first one) and use
-        // the one that comes after the function name.
-        let params_node = if fn_node.kind() == "method_declaration" {
-            fn_node
-                .child_by_field_name("parameters")
-                .or_else(|| find_nth_child_of_kinds(fn_node, PARAM_NODE_KINDS, 1))
+        if let Some(range) = parameter_replace_span(fn_node, lang, source) {
+            edits.push((range, new_params.clone()));
+        } else if lang == Language::Ruby {
+            let Some(name_node) = fn_node.child_by_field_name("name") else {
+                return Err(sig_invalid(format!(
+                    "ast.rewrite_signature could not locate parameters for {lang}"
+                )));
+            };
+            let at = name_node.end_byte();
+            edits.push((at..at, new_params.clone()));
         } else {
-            find_first_child_of_kinds(fn_node, PARAM_NODE_KINDS)
-        };
-        if let Some(node) = params_node {
-            edits.push((node.start_byte()..node.end_byte(), new_params.clone()));
+            return Err(sig_invalid(format!(
+                "ast.rewrite_signature could not locate parameters for {lang}"
+            )));
         }
     }
 
     // -- Return type --
     if let Some(new_ret) = &edit.return_type {
         let ret_empty = new_ret.trim().is_empty();
-        if let Some(range) = find_return_type_range(fn_node, lang, sig_end, source) {
+        if let Some(range) = return_replace_span(fn_node, lang, sig_end, source) {
             if ret_empty {
-                // Remove return type and preceding whitespace
                 let trimmed_start = source[..range.start].trim_end().len();
                 edits.push((trimmed_start..range.end, String::new()));
             } else {
                 edits.push((range, new_ret.clone()));
             }
-        } else if !ret_empty {
-            // No existing return type; insert after parameters
-            let insert_pos = if fn_node.kind() == "method_declaration" {
-                fn_node
-                    .child_by_field_name("parameters")
-                    .or_else(|| find_nth_child_of_kinds(fn_node, PARAM_NODE_KINDS, 1))
-            } else {
-                find_first_child_of_kinds(fn_node, PARAM_NODE_KINDS)
-            }
-            .map(|n| n.end_byte())
-            .unwrap_or(sig_end);
-            edits.push((insert_pos..insert_pos, format!(" {}", new_ret)));
+        } else if ret_empty {
+            // Optional annotation already absent. C# empty return is rejected earlier.
+        } else if lang == Language::Swift {
+            edits.push(swift_return_insert(fn_node, source, new_ret));
+        } else if lang == Language::CSharp {
+            return Err(sig_invalid(format!(
+                "ast.rewrite_signature could not locate return_type for {lang}"
+            )));
+        } else {
+            let insert_pos = parameter_node(fn_node)
+                .map(|n| n.end_byte())
+                .unwrap_or(sig_end);
+            edits.push((insert_pos..insert_pos, format!(" {new_ret}")));
         }
     }
 
@@ -1022,6 +1107,187 @@ fn find_nth_child_of_kinds<'a>(
         }
     }
     None
+}
+
+fn parameter_node(fn_node: tree_sitter_lib::Node) -> Option<tree_sitter_lib::Node> {
+    if fn_node.kind() == "method_declaration" {
+        // Go's first parameter_list is the receiver. C# and PHP hit field `parameters`.
+        fn_node
+            .child_by_field_name("parameters")
+            .or_else(|| find_nth_child_of_kinds(fn_node, PARAM_NODE_KINDS, 1))
+    } else {
+        find_first_child_of_kinds(fn_node, PARAM_NODE_KINDS)
+    }
+}
+
+fn parameter_replace_span(
+    fn_node: tree_sitter_lib::Node,
+    lang: Language,
+    source: &str,
+) -> Option<std::ops::Range<usize>> {
+    if lang == Language::Swift {
+        return swift_parameter_span(fn_node);
+    }
+    let node = parameter_node(fn_node)?;
+    let mut start = node.start_byte();
+    // Bare Ruby params (`def process data`) have no parentheses. The caller
+    // string includes them, so drop the space that separated the name.
+    if lang == Language::Ruby
+        && !source[start..node.end_byte()].starts_with('(')
+        && let Some(name) = fn_node.child_by_field_name("name")
+    {
+        let gap = &source[name.end_byte()..start];
+        if !gap.is_empty() && gap.chars().all(|ch| ch == ' ' || ch == '\t') {
+            start = name.end_byte();
+        }
+    }
+    Some(start..node.end_byte())
+}
+
+fn return_replace_span(
+    fn_node: tree_sitter_lib::Node,
+    lang: Language,
+    sig_end: usize,
+    source: &str,
+) -> Option<std::ops::Range<usize>> {
+    match lang {
+        Language::Swift => swift_return_span(fn_node),
+        Language::Kotlin => kotlin_return_span(fn_node),
+        Language::CSharp => csharp_return_span(fn_node),
+        Language::Php => php_return_span(fn_node),
+        _ => find_return_type_range(fn_node, lang, sig_end, source),
+    }
+}
+
+fn direct_child_kind<'a>(
+    node: tree_sitter_lib::Node<'a>,
+    kind: &str,
+) -> Option<tree_sitter_lib::Node<'a>> {
+    let mut cursor = node.walk();
+    node.children(&mut cursor)
+        .find(|child| child.kind() == kind)
+}
+
+/// Swift parameter clauses are an inlined `(` `)` repeat, not a named node.
+fn swift_parameter_span(fn_node: tree_sitter_lib::Node) -> Option<std::ops::Range<usize>> {
+    let name_end = fn_node.child_by_field_name("name")?.end_byte();
+    let mut open = None;
+    let mut close = None;
+    let mut cursor = fn_node.walk();
+    for child in fn_node.children(&mut cursor) {
+        if child.start_byte() < name_end {
+            continue;
+        }
+        if matches!(
+            child.kind(),
+            "async" | "throws" | "throws_clause" | "->" | "type_constraints" | "function_body"
+        ) {
+            break;
+        }
+        if child.kind() == "(" && open.is_none() {
+            open = Some(child.start_byte());
+        }
+        if child.kind() == ")" {
+            close = Some(child.end_byte());
+        }
+    }
+    Some(open?..close?)
+}
+
+/// `->` through modifiers, the type, and an immediate `!`. Stops before a comment.
+fn swift_return_span(fn_node: tree_sitter_lib::Node) -> Option<std::ops::Range<usize>> {
+    let mut cursor = fn_node.walk();
+    let children: Vec<_> = fn_node.children(&mut cursor).collect();
+    let arrow = children.iter().position(|child| child.kind() == "->")?;
+    let start = children[arrow].start_byte();
+    let mut end = children[arrow].end_byte();
+    for child in children.iter().skip(arrow + 1) {
+        if matches!(
+            child.kind(),
+            "comment" | "multiline_comment" | "type_constraints" | "function_body"
+        ) {
+            break;
+        }
+        end = child.end_byte();
+    }
+    Some(start..end)
+}
+
+fn swift_return_insert(
+    fn_node: tree_sitter_lib::Node,
+    source: &str,
+    value: &str,
+) -> (std::ops::Range<usize>, String) {
+    let anchor = direct_child_kind(fn_node, "type_constraints")
+        .or_else(|| direct_child_kind(fn_node, "function_body"))
+        .map(|node| node.start_byte())
+        .unwrap_or_else(|| fn_node.end_byte());
+    let mut text = String::new();
+    if anchor > 0
+        && source.is_char_boundary(anchor)
+        && source[..anchor]
+            .chars()
+            .next_back()
+            .is_some_and(|ch| !ch.is_whitespace())
+    {
+        text.push(' ');
+    }
+    text.push_str(value.trim());
+    if source.is_char_boundary(anchor)
+        && source[anchor..]
+            .chars()
+            .next()
+            .is_some_and(|ch| !ch.is_whitespace())
+    {
+        text.push(' ');
+    }
+    (anchor..anchor, text)
+}
+
+fn kotlin_return_span(fn_node: tree_sitter_lib::Node) -> Option<std::ops::Range<usize>> {
+    let params_end = direct_child_kind(fn_node, "function_value_parameters")?.end_byte();
+    let mut cursor = fn_node.walk();
+    let mut start = None;
+    let mut end = None;
+    for child in fn_node.children(&mut cursor) {
+        if child.start_byte() < params_end {
+            continue;
+        }
+        if matches!(child.kind(), "type_constraints" | "function_body") {
+            break;
+        }
+        if start.is_none() {
+            if child.kind() == ":" {
+                start = Some(child.start_byte());
+                end = Some(child.end_byte());
+            }
+            continue;
+        }
+        end = Some(child.end_byte());
+    }
+    Some(start?..end?)
+}
+
+fn csharp_return_span(fn_node: tree_sitter_lib::Node) -> Option<std::ops::Range<usize>> {
+    let field = if fn_node.kind() == "local_function_statement" {
+        "type"
+    } else {
+        "returns"
+    };
+    let node = fn_node.child_by_field_name(field)?;
+    Some(node.start_byte()..node.end_byte())
+}
+
+fn php_return_span(fn_node: tree_sitter_lib::Node) -> Option<std::ops::Range<usize>> {
+    let ty = fn_node.child_by_field_name("return_type")?;
+    let mut colon_start = None;
+    let mut cursor = fn_node.walk();
+    for child in fn_node.children(&mut cursor) {
+        if child.kind() == ":" && child.end_byte() <= ty.start_byte() {
+            colon_start = Some(child.start_byte());
+        }
+    }
+    Some(colon_start.unwrap_or_else(|| ty.start_byte())..ty.end_byte())
 }
 
 /// Find the visibility/modifier node for a function definition.
@@ -1671,7 +1937,7 @@ mod tests {
                 lang: Language::CSharp,
                 source: "class C { void bar() {} }\n",
                 parameters: true,
-                return_type: false,
+                return_type: true,
                 visibility: false,
                 generics: false,
             },
@@ -1679,14 +1945,14 @@ mod tests {
                 lang: Language::Php,
                 source: "<?php function bar() {}\n",
                 parameters: true,
-                return_type: false,
+                return_type: true,
                 visibility: false,
                 generics: false,
             },
             Case {
                 lang: Language::Ruby,
                 source: "def bar\n  1\nend\n",
-                parameters: false,
+                parameters: true,
                 return_type: false,
                 visibility: false,
                 generics: false,
@@ -1718,16 +1984,16 @@ mod tests {
             Case {
                 lang: Language::Swift,
                 source: "func bar() {}\n",
-                parameters: false,
-                return_type: false,
+                parameters: true,
+                return_type: true,
                 visibility: false,
                 generics: false,
             },
             Case {
                 lang: Language::Kotlin,
                 source: "fun bar() {}\n",
-                parameters: false,
-                return_type: false,
+                parameters: true,
+                return_type: true,
                 visibility: false,
                 generics: false,
             },
@@ -1743,6 +2009,11 @@ mod tests {
             assert_eq!(caps.visibility, case.visibility, "vis cap {}", case.lang);
             assert_eq!(caps.generics, case.generics, "generics cap {}", case.lang);
 
+            let return_probe = match case.lang {
+                Language::Swift => "-> i32",
+                Language::Kotlin | Language::Php => ": i32",
+                _ => "i32",
+            };
             let fields: [(&str, FunctionSigEdit, bool); 3] = [
                 (
                     "parameters",
@@ -1755,7 +2026,7 @@ mod tests {
                 (
                     "return_type",
                     FunctionSigEdit {
-                        return_type: Some("i32".into()),
+                        return_type: Some(return_probe.into()),
                         ..Default::default()
                     },
                     case.return_type,
@@ -2386,6 +2657,526 @@ mod tests {
         assert!(
             rewrite_function_signature(&source, "main", &edit, Language::Rust).is_none(),
             "Option rewrite_function_signature must stay None on deadline"
+        );
+    }
+
+    fn sig_edit(parameters: Option<&str>, return_type: Option<&str>) -> FunctionSigEdit {
+        FunctionSigEdit {
+            parameters: parameters.map(str::to_string),
+            return_type: return_type.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    fn must_rewrite(src: &str, name: &str, edit: FunctionSigEdit, lang: Language) -> String {
+        try_rewrite_function_signature(src, name, &edit, lang)
+            .unwrap_or_else(|err| panic!("{lang} rewrite failed: {err}"))
+            .unwrap_or_else(|| panic!("{lang} {name} not found in {src}"))
+    }
+
+    #[test]
+    fn rewrite_ruby_parameters_and_refusals() {
+        let src = "def process(data)\n  data\nend\n";
+        let out = must_rewrite(
+            src,
+            "process",
+            sig_edit(Some("(data, flag = true)"), None),
+            Language::Ruby,
+        );
+        assert!(out.contains("def process(data, flag = true)"), "{out}");
+        assert!(out.contains("data\nend"), "{out}");
+
+        let singleton = "def self.process(data)\n  data\nend\n";
+        let out = must_rewrite(
+            singleton,
+            "process",
+            sig_edit(Some("(data, flag = true)"), None),
+            Language::Ruby,
+        );
+        assert!(out.contains("def self.process(data, flag = true)"), "{out}");
+        assert!(out.contains("self"), "{out}");
+
+        let bare_fn = "def process\n  1\nend\n";
+        let out = must_rewrite(
+            bare_fn,
+            "process",
+            sig_edit(Some("(data)"), None),
+            Language::Ruby,
+        );
+        assert!(out.contains("def process(data)"), "{out}");
+        assert!(out.contains("end"), "{out}");
+
+        let bare_list = "def process data, flag\n  1\nend\n";
+        let out = must_rewrite(
+            bare_list,
+            "process",
+            sig_edit(Some("(data)"), None),
+            Language::Ruby,
+        );
+        assert!(out.contains("def process(data)"), "{out}");
+        assert!(!out.contains("flag"), "{out}");
+
+        let endless = "def process(data) = data\n";
+        let out = must_rewrite(
+            endless,
+            "process",
+            sig_edit(Some("(data, flag = true)"), None),
+            Language::Ruby,
+        );
+        assert!(
+            out.contains("def process(data, flag = true) = data"),
+            "{out}"
+        );
+
+        let lookalike =
+            "# def process(old)\ndef process(data)\n  s = \"def process(old)\"\n  data\nend\n";
+        let out = must_rewrite(
+            lookalike,
+            "process",
+            sig_edit(Some("(data, flag)"), None),
+            Language::Ruby,
+        );
+        assert!(out.contains("# def process(old)"), "{out}");
+        assert!(out.contains("\"def process(old)\""), "{out}");
+        assert!(out.contains("def process(data, flag)"), "{out}");
+
+        let receiver = "def obj.bar(data)\n  data\nend\n";
+        let out = must_rewrite(
+            receiver,
+            "bar",
+            sig_edit(Some("(data, flag)"), None),
+            Language::Ruby,
+        );
+        assert!(out.contains("def obj.bar(data, flag)"), "{out}");
+        assert!(
+            try_rewrite_function_signature(
+                receiver,
+                "obj",
+                &sig_edit(Some("(x)"), None),
+                Language::Ruby
+            )
+            .unwrap()
+            .is_none(),
+            "receiver identifier is not the method name"
+        );
+
+        assert!(
+            try_rewrite_function_signature(
+                "define_method(:process) { |x| x }\n",
+                "process",
+                &sig_edit(Some("(x)"), None),
+                Language::Ruby,
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        let err = try_rewrite_function_signature(
+            src,
+            "process",
+            &sig_edit(None, Some("-> Integer")),
+            Language::Ruby,
+        )
+        .unwrap_err();
+        assert!(crate::exit::is_invalid_input(&err), "{err}");
+        assert!(err.to_string().contains("return_type"), "{err}");
+
+        let err = try_rewrite_function_signature(
+            src,
+            "process",
+            &FunctionSigEdit {
+                visibility: Some("private".into()),
+                ..Default::default()
+            },
+            Language::Ruby,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("visibility"), "{err}");
+    }
+
+    #[test]
+    fn rewrite_swift_signature_preserves_modifiers_and_comments() {
+        let src = "public func process<T>(x: T) async throws -> Int where T: Equatable {\n    return 1\n}\n";
+        let out = must_rewrite(
+            src,
+            "process",
+            sig_edit(Some("(x: T, y: Int)"), Some("-> String")),
+            Language::Swift,
+        );
+        assert!(
+            out.contains(
+                "public func process<T>(x: T, y: Int) async throws -> String where T: Equatable"
+            ),
+            "{out}"
+        );
+        assert!(out.contains("return 1"), "{out}");
+        assert!(!out.contains("-> Int"), "{out}");
+
+        let async_fn = "func process(x: Int) async throws { return x }\n";
+        let out = must_rewrite(
+            async_fn,
+            "process",
+            sig_edit(None, Some("-> Int")),
+            Language::Swift,
+        );
+        assert!(out.contains("async throws -> Int {"), "{out}");
+        assert!(!out.contains("-> Int{"), "{out}");
+        assert!(!out.contains("-> Int async"), "{out}");
+
+        let where_fn = "func process<T>(x: T) where T: Equatable {\n    return x\n}\n";
+        let out = must_rewrite(
+            where_fn,
+            "process",
+            sig_edit(None, Some("-> Int")),
+            Language::Swift,
+        );
+        assert!(out.contains("-> Int where"), "{out}");
+        assert!(!out.contains("Intwhere"), "{out}");
+
+        let bang = "func process() -> Int! { return 1 }\n";
+        let out = must_rewrite(
+            bang,
+            "process",
+            sig_edit(None, Some("-> String")),
+            Language::Swift,
+        );
+        assert!(out.contains("-> String"), "{out}");
+        assert!(!out.contains('!'), "{out}");
+
+        let sending = "func process() -> sending String { return \"\" }\n";
+        let out = must_rewrite(
+            sending,
+            "process",
+            sig_edit(None, Some("-> Int")),
+            Language::Swift,
+        );
+        assert!(out.contains("-> Int"), "{out}");
+        assert!(!out.contains("sending"), "{out}");
+
+        let comment = "func process() -> Int /* keep */ { return 1 }\n";
+        let out = must_rewrite(
+            comment,
+            "process",
+            sig_edit(None, Some("-> String")),
+            Language::Swift,
+        );
+        assert!(out.contains("-> String"), "{out}");
+        assert!(out.contains("/* keep */"), "{out}");
+        assert!(out.contains("return 1"), "{out}");
+
+        let protocol = "protocol P {\n    func process(x: Int) -> Int\n}\n";
+        let out = must_rewrite(
+            protocol,
+            "process",
+            sig_edit(Some("(x: Int, y: Int)"), Some("-> String")),
+            Language::Swift,
+        );
+        assert!(
+            out.contains("func process(x: Int, y: Int) -> String"),
+            "{out}"
+        );
+
+        let protocol_comment = "protocol P {\n    func process() -> Int /* keep */\n}\n";
+        let out = must_rewrite(
+            protocol_comment,
+            "process",
+            sig_edit(None, Some("-> String")),
+            Language::Swift,
+        );
+        assert!(out.contains("-> String"), "{out}");
+        assert!(out.contains("/* keep */"), "{out}");
+
+        let lookalike = "func process(x: Int) -> Int { return 1 }\nlet s = \"func process(x: Int) -> Int\"\n// func process(x: Int) -> Int\n";
+        let out = must_rewrite(
+            lookalike,
+            "process",
+            sig_edit(Some("(y: Int)"), Some("-> String")),
+            Language::Swift,
+        );
+        assert!(out.contains("func process(y: Int) -> String"), "{out}");
+        assert!(out.contains("\"func process(x: Int) -> Int\""), "{out}");
+        assert!(out.contains("// func process(x: Int) -> Int"), "{out}");
+
+        assert!(
+            try_rewrite_function_signature(
+                "// func process(x: Int) -> Int\n",
+                "process",
+                &sig_edit(Some("(y: Int)"), None),
+                Language::Swift,
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        let err = try_rewrite_function_signature(
+            src,
+            "process",
+            &FunctionSigEdit {
+                visibility: Some("private".into()),
+                ..Default::default()
+            },
+            Language::Swift,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("visibility"), "{err}");
+        let err = try_rewrite_function_signature(
+            "func process() -> Int { return 1 }\n",
+            "process",
+            &sig_edit(None, Some("Int")),
+            Language::Swift,
+        )
+        .unwrap_err();
+        assert!(crate::exit::is_invalid_input(&err), "{err}");
+        assert!(err.to_string().contains("return_type"), "{err}");
+    }
+
+    #[test]
+    fn rewrite_kotlin_signature_preserves_receiver() {
+        let src = "suspend fun <T> List<T>.process(x: T): T where T : Any {\n    return x\n}\n";
+        let out = must_rewrite(
+            src,
+            "process",
+            sig_edit(Some("(x: T, y: Int)"), Some(": List<T>")),
+            Language::Kotlin,
+        );
+        assert!(
+            out.contains("suspend fun <T> List<T>.process(x: T, y: Int): List<T> where T : Any"),
+            "{out}"
+        );
+        assert!(out.contains("return x"), "{out}");
+        let err = try_rewrite_function_signature(
+            src,
+            "process",
+            &sig_edit(None, Some("-> Int")),
+            Language::Kotlin,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("return_type"), "{err}");
+        assert!(crate::exit::is_invalid_input(&err), "{err}");
+    }
+
+    #[test]
+    fn rewrite_csharp_and_php_return_types() {
+        let src = "[Obsolete]\npublic async Task<int> Process<T>(T x) where T : struct {\n    return 1;\n}\n";
+        let out = must_rewrite(
+            src,
+            "Process",
+            sig_edit(Some("(T x, int y)"), Some("Task<string>")),
+            Language::CSharp,
+        );
+        assert!(out.contains("[Obsolete]"), "{out}");
+        assert!(
+            out.contains("public async Task<string> Process<T>(T x, int y) where T : struct"),
+            "{out}"
+        );
+        assert!(out.contains("return 1;"), "{out}");
+
+        let expr = "public int Process(int x) => x;\n";
+        let out = must_rewrite(
+            expr,
+            "Process",
+            sig_edit(None, Some("long")),
+            Language::CSharp,
+        );
+        assert!(out.contains("public long Process(int x) => x;"), "{out}");
+
+        let local = "int process(int x) { return x; }\n";
+        let out = must_rewrite(
+            local,
+            "process",
+            sig_edit(None, Some("long")),
+            Language::CSharp,
+        );
+        assert!(out.contains("long process(int x)"), "{out}");
+        assert!(out.contains("return x;"), "{out}");
+
+        let lookalike = "// void process(int x)\nvoid process(int x) { return 1; }\nstring s = \"void process(int x)\";\n";
+        let out = must_rewrite(
+            lookalike,
+            "process",
+            sig_edit(None, Some("long")),
+            Language::CSharp,
+        );
+        assert!(out.contains("// void process(int x)"), "{out}");
+        assert!(out.contains("\"void process(int x)\""), "{out}");
+        assert!(out.contains("long process(int x)"), "{out}");
+
+        let ctor = "class C { public C(int x) {} }\n";
+        assert!(
+            try_rewrite_function_signature(
+                ctor,
+                "C",
+                &sig_edit(None, Some("string")),
+                Language::CSharp,
+            )
+            .unwrap()
+            .is_none()
+        );
+        let both = "class C { public C(int x) {} }\nclass D { public void C(int x) {} }\n";
+        let out = must_rewrite(both, "C", sig_edit(None, Some("string")), Language::CSharp);
+        assert!(out.contains("public C(int x)"), "{out}");
+        assert!(out.contains("public string C(int x)"), "{out}");
+
+        let err = try_rewrite_function_signature(
+            src,
+            "Process",
+            &sig_edit(None, Some("-> string")),
+            Language::CSharp,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("return_type"), "{err}");
+        assert!(!err.to_string().contains("does not support"), "{err}");
+        for bad in ["", "   ", ": string"] {
+            let err = try_rewrite_function_signature(
+                src,
+                "Process",
+                &sig_edit(None, Some(bad)),
+                Language::CSharp,
+            )
+            .unwrap_err();
+            assert!(crate::exit::is_invalid_input(&err), "{bad}: {err}");
+            assert!(err.to_string().contains("return_type"), "{err}");
+        }
+        let err = try_rewrite_function_signature(
+            src,
+            "Process",
+            &FunctionSigEdit {
+                visibility: Some("private".into()),
+                ..Default::default()
+            },
+            Language::CSharp,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("visibility"), "{err}");
+
+        let php =
+            "<?php\nclass C {\npublic static function &process($x): int {\n    return $x;\n}\n}\n";
+        let out = must_rewrite(
+            php,
+            "process",
+            sig_edit(Some("($x, $y)"), Some(": array")),
+            Language::Php,
+        );
+        assert!(
+            out.contains("public static function &process($x, $y): array"),
+            "{out}"
+        );
+        assert!(out.contains("return $x;"), "{out}");
+        let err = try_rewrite_function_signature(
+            php,
+            "process",
+            &sig_edit(None, Some("string")),
+            Language::Php,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("return_type"), "{err}");
+        assert!(crate::exit::is_invalid_input(&err), "{err}");
+    }
+
+    #[test]
+    fn rewrite_shell_parameters_stay_unsupported() {
+        let src = "# bar() { echo old; }\nbar() { echo 1; }\necho \"bar() { echo old; }\"\n";
+        let err = try_rewrite_function_signature(
+            src,
+            "bar",
+            &sig_edit(Some("(a, b)"), None),
+            Language::Shell,
+        )
+        .unwrap_err();
+        assert!(crate::exit::is_invalid_input(&err), "{err}");
+        assert!(err.to_string().contains("parameters"), "{err}");
+        let err = try_rewrite_function_signature(
+            src,
+            "bar",
+            &sig_edit(None, Some("int")),
+            Language::Shell,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("return_type"), "{err}");
+    }
+
+    #[test]
+    fn rewrite_java_constructor_parameters_still_apply() {
+        let src = "class C { public C(int x) {} }\n";
+        let out = must_rewrite(
+            src,
+            "C",
+            sig_edit(Some("(int x, int y)"), None),
+            Language::Java,
+        );
+        assert!(out.contains("public C(int x, int y)"), "{out}");
+        assert!(
+            try_rewrite_function_signature(
+                src,
+                "C",
+                &sig_edit(None, Some("String")),
+                Language::Java,
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn rewrite_signature_first_match_leaves_later_function() {
+        let src = "def process(data)\n  1\nend\ndef process(other)\n  2\nend\n";
+        let out = must_rewrite(
+            src,
+            "process",
+            sig_edit(Some("(data, flag)"), None),
+            Language::Ruby,
+        );
+        assert!(out.contains("def process(data, flag)"), "{out}");
+        assert!(out.contains("def process(other)"), "{out}");
+    }
+
+    #[test]
+    fn find_function_span_swift_stops_at_body() {
+        let source = "func process(x: Int) -> Int {\n    return x\n}\n";
+        let span = find_function_span(source, "process", Language::Swift).unwrap();
+        assert!(span.signature_text.contains("process"));
+        assert!(span.signature_text.contains("->"));
+        assert!(!span.signature_text.contains("return x"));
+    }
+
+    #[test]
+    fn rewrite_swift_or_timeout_deadline_is_parse_timeout() {
+        let source = crate::ast::nested_rust_source_for_timeout(80_000);
+        let edit = sig_edit(Some("()"), Some("-> Int"));
+        let _guard = crate::ast::ParseTimeoutGuard::set(std::time::Duration::from_millis(1));
+        let err = rewrite_function_signature_or_timeout(&source, "main", &edit, Language::Swift)
+            .unwrap_err();
+        assert_eq!(
+            crate::fallback::error_kind_str(&err),
+            Some("parse_timeout"),
+            "expected parse_timeout, got {err}"
+        );
+    }
+
+    #[test]
+    fn rewrite_swift_deadline_stays_none() {
+        let source = crate::ast::nested_rust_source_for_timeout(80_000);
+        let edit = sig_edit(Some("()"), Some("-> Int"));
+        let _guard = crate::ast::ParseTimeoutGuard::set(std::time::Duration::from_millis(1));
+        assert!(
+            rewrite_function_signature(&source, "main", &edit, Language::Swift).is_none(),
+            "Option rewrite_function_signature must stay None on deadline"
+        );
+    }
+
+    #[test]
+    fn rewrite_swift_missing_name_is_not_parse_timeout() {
+        let edit = sig_edit(Some("()"), None);
+        let out = rewrite_function_signature_or_timeout(
+            "func process() {}\n",
+            "absent",
+            &edit,
+            Language::Swift,
+        )
+        .unwrap();
+        assert!(
+            out.is_none(),
+            "missing name must stay None, not parse_timeout"
         );
     }
 

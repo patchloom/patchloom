@@ -7812,6 +7812,46 @@ fn ast_rewrite_signature_in_content_structured() {
 
 #[cfg(all(feature = "ast", any(feature = "cli", feature = "files")))]
 #[test]
+fn ast_rewrite_signature_in_content_kotlin_and_ruby_return() {
+    use crate::ast::Language;
+    use crate::ast::rewrite::FunctionSigEdit;
+
+    let src = "fun process(x: Int): Int {\n    return x\n}\n";
+    let edit = FunctionSigEdit {
+        parameters: Some("(x: Int, y: Int)".into()),
+        return_type: Some(": List<Int>".into()),
+        ..Default::default()
+    };
+    let r =
+        ast_rewrite_signature_in_content(src, "process", &edit, None, Language::Kotlin).unwrap();
+    assert!(r.changed);
+    assert!(
+        r.new_content
+            .contains("fun process(x: Int, y: Int): List<Int>"),
+        "{}",
+        r.new_content
+    );
+    assert!(r.new_content.contains("return x"), "{}", r.new_content);
+
+    let err = ast_rewrite_signature_in_content(
+        "def process(data)\n  data\nend\n",
+        "process",
+        &FunctionSigEdit {
+            return_type: Some("-> Integer".into()),
+            ..Default::default()
+        },
+        None,
+        Language::Ruby,
+    )
+    .unwrap_err();
+    assert_eq!(
+        crate::fallback::edit_error_kind(&err),
+        Some(EditErrorKind::InvalidInput)
+    );
+}
+
+#[cfg(all(feature = "ast", any(feature = "cli", feature = "files")))]
+#[test]
 fn ast_rewrite_signature_in_content_no_match() {
     use crate::ast::Language;
     use crate::ast::rewrite::FunctionSigEdit;

@@ -1655,6 +1655,62 @@ fn test_ast_rewrite_signature_check() {
 
 #[test]
 #[cfg(feature = "ast")]
+fn test_ast_rewrite_signature_kotlin_apply() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("Widget.kt");
+    fs::write(&file, "fun process(x: Int): Int {\n    return x\n}\n").unwrap();
+
+    patchloom_in(dir.path())
+        .args([
+            "ast",
+            "rewrite-signature",
+            "Widget.kt",
+            "--old",
+            "process",
+            "--parameters",
+            "(x: Int, y: Int)",
+            "--return-type",
+            ": List<Int>",
+            "--apply",
+        ])
+        .assert()
+        .code(0);
+
+    let content = fs::read_to_string(&file).unwrap();
+    assert!(
+        content.contains("fun process(x: Int, y: Int): List<Int>"),
+        "{content}"
+    );
+    assert!(content.contains("return x"), "{content}");
+}
+
+#[test]
+#[cfg(feature = "ast")]
+fn test_ast_rewrite_signature_shell_check_invalid() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("script.sh");
+    let original = "bar() { echo 1; }\n";
+    fs::write(&file, original).unwrap();
+
+    patchloom_in(dir.path())
+        .args([
+            "ast",
+            "rewrite-signature",
+            "script.sh",
+            "--old",
+            "bar",
+            "--parameters",
+            "()",
+            "--check",
+        ])
+        .assert()
+        .code(1);
+
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
+}
+
+#[test]
+#[cfg(feature = "ast")]
 fn test_ast_wrap_apply() {
     let dir = TempDir::new().unwrap();
     let file = dir.path().join("lib.rs");

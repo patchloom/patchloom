@@ -5420,6 +5420,64 @@ async fn test_mcp_ast_rewrite_signature_missing_reports_detail() {
 
 #[tokio::test]
 #[cfg(feature = "ast")]
+async fn test_mcp_ast_rewrite_signature_ruby_applies() {
+    if !has_mcp_support() {
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("lib.rb"),
+        "def process(data)\n  data\nend\n",
+    )
+    .unwrap();
+    let client = spawn_mcp_client(dir.path()).await;
+    let (is_error, val) = call_tool_value(
+        &client,
+        "ast_rewrite_signature",
+        serde_json::json!({
+            "path": "lib.rb",
+            "old": "process",
+            "parameters": "(data, flag)"
+        }),
+    )
+    .await;
+    assert!(!is_error, "ruby signature rewrite should succeed: {val}");
+    let content = fs::read_to_string(dir.path().join("lib.rb")).unwrap();
+    assert!(content.contains("def process(data, flag)"), "{content}");
+    assert!(content.contains("data\nend"), "{content}");
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+#[cfg(feature = "ast")]
+async fn test_mcp_ast_rewrite_signature_ruby_return_refused() {
+    if !has_mcp_support() {
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let original = "def process(data)\n  data\nend\n";
+    fs::write(dir.path().join("lib.rb"), original).unwrap();
+    let client = spawn_mcp_client(dir.path()).await;
+    let (is_error, val) = call_tool_value(
+        &client,
+        "ast_rewrite_signature",
+        serde_json::json!({
+            "path": "lib.rb",
+            "old": "process",
+            "return_type": "-> Integer"
+        }),
+    )
+    .await;
+    assert!(is_error, "ruby return_type must be a tool error: {val}");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("lib.rb")).unwrap(),
+        original
+    );
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+#[cfg(feature = "ast")]
 async fn test_mcp_ast_refs_finds_references() {
     if !has_mcp_support() {
         return;
