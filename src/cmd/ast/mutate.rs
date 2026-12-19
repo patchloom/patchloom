@@ -80,7 +80,11 @@ pub(super) fn run_rename(args: RenameArgs, global: &GlobalFlags) -> anyhow::Resu
         let path = &paths[0];
         match crate::files::try_read_text_file(path) {
             Ok(source) => {
-                if crate::ast::rename::source_may_have_rename(&source, old) {
+                if crate::ast::rename::source_may_have_rename(
+                    &source,
+                    old,
+                    crate::ast::Language::from_path(path),
+                ) {
                     vec![rename_op(path)]
                 } else {
                     Vec::new()
@@ -120,7 +124,11 @@ pub(super) fn run_rename(args: RenameArgs, global: &GlobalFlags) -> anyhow::Resu
                     return None;
                 }
             };
-            if !crate::ast::rename::source_may_have_rename(&source, old) {
+            if !crate::ast::rename::source_may_have_rename(
+                &source,
+                old,
+                crate::ast::Language::from_path(path),
+            ) {
                 return None;
             }
             Some(rename_op(path))

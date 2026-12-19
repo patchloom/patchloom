@@ -146,9 +146,22 @@ pub fn rename_in_source(
 }
 
 /// Cheap prefilter: identifier substring only, no parse or rewrite (#2545).
+///
+/// HTML tag rename matches `tag_name` with ASCII case folding, so HTML
+/// lowercases the needle and the source. Every other language stays
+/// byte-exact and is not lowercased.
 #[cfg_attr(not(any(feature = "cli", feature = "mcp")), allow(dead_code))]
-pub(crate) fn source_may_have_rename(source: &str, old_name: &str) -> bool {
-    !old_name.is_empty() && source.contains(old_name)
+pub(crate) fn source_may_have_rename(source: &str, old_name: &str, lang: Language) -> bool {
+    if old_name.is_empty() {
+        return false;
+    }
+    if lang == Language::Html {
+        source
+            .to_ascii_lowercase()
+            .contains(&old_name.to_ascii_lowercase())
+    } else {
+        source.contains(old_name)
+    }
 }
 
 /// One parse: AST rename match, else word-boundary. Timeout fails closed
@@ -579,6 +592,31 @@ function foo($x) {
             );
         }
         reject_empty_rename_names("foo", "bar").expect("non-empty names");
+    }
+
+    #[test]
+    fn source_may_have_rename_html_ignores_ascii_case() {
+        let source = "<DIV></DIV>";
+        assert!(
+            source_may_have_rename(source, "div", Language::Html),
+            "HTML tag rename folds ASCII case"
+        );
+        assert!(
+            !source_may_have_rename(source, "div", Language::Rust),
+            "non-HTML stays byte-exact when the source only has DIV"
+        );
+        assert!(
+            source_may_have_rename(source, "DIV", Language::Rust),
+            "exact substring still matches"
+        );
+        assert!(
+            source_may_have_rename("<div></div>", "div", Language::Rust),
+            "exact lowercase still matches"
+        );
+        assert!(
+            !source_may_have_rename(source, "", Language::Html),
+            "empty old name is not a match"
+        );
     }
 
     #[test]
