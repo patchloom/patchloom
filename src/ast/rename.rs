@@ -205,28 +205,28 @@ fn collect_rename_nodes(
 
     // CSS class selectors are `class_name` nodes (`button`), not the leading dot.
     // Match that text exactly so `.button` does not rewrite `.button-icon`.
+    // Strip one leading `.` from the needle and the replacement. A new name of
+    // `.btn` must splice as `btn`, not `..btn`.
     if lang == Language::Css
         && node.kind() == "class_name"
         && let Ok(text) = node.utf8_text(source.as_bytes())
     {
         let needle = old_name.strip_prefix('.').unwrap_or(old_name);
         if text == needle {
-            let replacement = if old_name.starts_with('.') {
-                new_name.strip_prefix('.').unwrap_or(new_name)
-            } else {
-                new_name
-            };
+            let replacement = new_name.strip_prefix('.').unwrap_or(new_name);
             results.push((node.start_byte(), node.end_byte(), replacement.to_string()));
             return;
         }
     }
 
-    // HTML tag names are `tag_name` nodes, not `identifier`. Without this,
-    // `ast rename` on `.html` leaves `<div>` unchanged.
+    // HTML tag names are `tag_name` nodes, not `identifier`. Compare ASCII
+    // case-insensitively so `<DIV>` and `</div>` both match `div`. Write
+    // `new_name` as given (not a case-preserving transform). A longer name
+    // such as `division` does not match.
     if lang == Language::Html
         && node.kind() == "tag_name"
         && let Ok(text) = node.utf8_text(source.as_bytes())
-        && text == old_name
+        && text.eq_ignore_ascii_case(old_name)
     {
         results.push((node.start_byte(), node.end_byte(), new_name.to_string()));
         return;
