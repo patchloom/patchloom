@@ -938,6 +938,14 @@ mod basic {
     }
 
     #[test]
+    fn parse_toml_table_header_without_key_is_error() {
+        // toml_edit 0.25.22: `[ ]` is a standard table header with no key.
+        // Older parsers panicked here; this path must return a parse error.
+        let err = parse_doc("[ ]\n", &FileFormat::Toml).unwrap_err();
+        assert!(crate::exit::is_parse_error(&err), "{err}");
+    }
+
+    #[test]
     fn parse_value_bool() {
         assert_eq!(parse_value("true"), json!(true));
     }
