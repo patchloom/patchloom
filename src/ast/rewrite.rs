@@ -1040,6 +1040,15 @@ fn rewrite_sig_generic(
             } else if !ret_empty {
                 edits.push(swift_return_insert(fn_node, source, new_ret));
             }
+        } else if lang == Language::Kotlin {
+            if let Some(kotlin_edits) = kotlin_return_edits(fn_node, source, new_ret, ret_empty) {
+                edits.extend(kotlin_edits);
+            } else if !ret_empty {
+                let insert_pos = parameter_node(fn_node)
+                    .map(|n| n.end_byte())
+                    .unwrap_or(sig_end);
+                edits.push((insert_pos..insert_pos, format!(" {new_ret}")));
+            }
         } else if let Some(range) = return_replace_span(fn_node, lang, sig_end, source) {
             if ret_empty {
                 let trimmed_start = source[..range.start].trim_end().len();
@@ -1156,7 +1165,6 @@ fn return_replace_span(
 ) -> Option<std::ops::Range<usize>> {
     match lang {
         Language::Swift => swift_return_span(fn_node),
-        Language::Kotlin => kotlin_return_span(fn_node),
         Language::CSharp => csharp_return_span(fn_node),
         Language::Php => php_return_span(fn_node),
         _ => find_return_type_range(fn_node, lang, sig_end, source),
@@ -1321,31 +1329,83 @@ fn swift_return_insert(
     (anchor..anchor, text)
 }
 
-fn kotlin_return_span(fn_node: tree_sitter_lib::Node) -> Option<std::ops::Range<usize>> {
+fn kotlin_gap_comment(kind: &str) -> bool {
+    matches!(kind, "line_comment" | "multiline_comment" | "comment")
+}
+
+/// Replace or remove a Kotlin `:` return. Comments before the colon, or
+/// between the colon and the type, stay outside the replaced bytes.
+fn kotlin_return_edits(
+    fn_node: tree_sitter_lib::Node,
+    source: &str,
+    new_ret: &str,
+    remove: bool,
+) -> Option<Vec<(std::ops::Range<usize>, String)>> {
     let params_end = direct_child_kind(fn_node, "function_value_parameters")?.end_byte();
     let mut cursor = fn_node.walk();
-    let mut start = None;
-    let mut end = None;
-    for child in fn_node.children(&mut cursor) {
+    let children: Vec<_> = fn_node.children(&mut cursor).collect();
+    let mut colon = None;
+    let mut parts = Vec::new();
+    let mut comment_inside = false;
+    for child in children {
         if child.start_byte() < params_end {
             continue;
         }
-        if matches!(
-            child.kind(),
-            "comment" | "multiline_comment" | "type_constraints" | "function_body"
-        ) {
+        let kind = child.kind();
+        if matches!(kind, "type_constraints" | "function_body") {
             break;
         }
-        if start.is_none() {
-            if child.kind() == ":" {
-                start = Some(child.start_byte());
-                end = Some(child.end_byte());
+        if kotlin_gap_comment(kind) {
+            if colon.is_some() {
+                comment_inside = true;
             }
             continue;
         }
-        end = Some(child.end_byte());
+        if colon.is_none() {
+            if kind == ":" {
+                colon = Some(child);
+            }
+            continue;
+        }
+        if kind == "type_modifiers" {
+            parts.push(child);
+            continue;
+        }
+        parts.push(child);
+        break;
     }
-    Some(start?..end?)
+    let colon = colon?;
+    let replacement = if remove {
+        String::new()
+    } else {
+        new_ret.to_string()
+    };
+    let colon_start = if remove {
+        source[..colon.start_byte()].trim_end().len()
+    } else {
+        colon.start_byte()
+    };
+    if parts.is_empty() {
+        return Some(vec![(colon_start..colon.end_byte(), replacement)]);
+    }
+    if !comment_inside {
+        let end = parts.last()?.end_byte();
+        return Some(vec![(colon_start..end, replacement)]);
+    }
+    let mut edits = vec![(colon_start..colon.end_byte(), replacement)];
+    for part in &parts {
+        let mut start = part.start_byte();
+        while start > colon.end_byte() {
+            let prev = source.as_bytes()[start - 1];
+            if prev == b' ' || prev == b'\t' {
+                start -= 1;
+            } else {
+                break;
+            }
+        }
+        edits.push((start..part.end_byte(), String::new()));
+    }
+    Some(edits)
 }
 
 fn csharp_return_span(fn_node: tree_sitter_lib::Node) -> Option<std::ops::Range<usize>> {
@@ -3050,6 +3110,44 @@ mod tests {
             out.contains("fun process(): String /* keep */ { return x }"),
             "{out}"
         );
+        assert!(!out.contains("Int"), "{out}");
+
+        let before_colon = "fun process() /* keep */ : Int { return x }\n";
+        let out = must_rewrite(
+            before_colon,
+            "process",
+            sig_edit(None, Some(": String")),
+            Language::Kotlin,
+        );
+        assert!(
+            out.contains("fun process() /* keep */ : String { return x }"),
+            "{out}"
+        );
+        assert!(!out.contains(": Int"), "{out}");
+        assert!(!out.contains(": String /* keep */ :"), "{out}");
+
+        let between = "fun process(): /* keep */ Int { return x }\n";
+        let out = must_rewrite(
+            between,
+            "process",
+            sig_edit(None, Some(": String")),
+            Language::Kotlin,
+        );
+        assert!(out.contains("/* keep */"), "{out}");
+        assert!(out.contains(": String"), "{out}");
+        assert!(out.contains("return x"), "{out}");
+        assert!(!out.contains("Int"), "{out}");
+
+        let line_gap = "fun process(): // keep\n    Int { return x }\n";
+        let out = must_rewrite(
+            line_gap,
+            "process",
+            sig_edit(None, Some(": String")),
+            Language::Kotlin,
+        );
+        assert!(out.contains("// keep"), "{out}");
+        assert!(out.contains(": String"), "{out}");
+        assert!(out.contains("return x"), "{out}");
         assert!(!out.contains("Int"), "{out}");
         let err = try_rewrite_function_signature(
             src,
