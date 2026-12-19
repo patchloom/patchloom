@@ -36,9 +36,7 @@ fn complete_source_text(value: &Value) -> Option<String> {
         Value::Array(items) => {
             let mut joined = String::new();
             for item in items {
-                let Some(text) = item.as_str() else {
-                    return None;
-                };
+                let text = item.as_str()?;
                 joined.push_str(text);
             }
             Some(joined)
