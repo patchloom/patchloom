@@ -26,17 +26,29 @@ pub(crate) fn source_lines(text: &str) -> Vec<String> {
     lines
 }
 
-fn source_text(value: &Value) -> String {
+/// Text of a source that is a JSON string, or an array of only strings.
+///
+/// A number or a mixed array is not a finished cell body. Dropping those
+/// parts would make a partial source look equal to `new_source`.
+fn complete_source_text(value: &Value) -> Option<String> {
     match value {
-        Value::String(s) => s.clone(),
-        Value::Array(items) => items.iter().filter_map(Value::as_str).collect::<String>(),
-        _ => String::new(),
+        Value::String(text) => Some(text.clone()),
+        Value::Array(items) => {
+            let mut joined = String::new();
+            for item in items {
+                let text = item.as_str()?;
+                joined.push_str(text);
+            }
+            Some(joined)
+        }
+        _ => None,
     }
 }
 
 /// Replace the source of the cell whose `id` is `cell_id`.
 ///
-/// Returns the original text when the cell body is already `new_source`.
+/// Returns the original text when `source` is a string, or an array of only
+/// strings, and that text is already `new_source`.
 pub(crate) fn replace_cell_source(
     raw: &str,
     cell_id: &str,
@@ -73,11 +85,11 @@ pub(crate) fn replace_cell_source(
         }
         .into()),
         &[index] => {
-            let current = cells[index]
+            let already = cells[index]
                 .get("source")
-                .map(source_text)
-                .unwrap_or_default();
-            if current == new_source {
+                .and_then(complete_source_text)
+                .is_some_and(|current| current == new_source);
+            if already {
                 return Ok(raw.to_string());
             }
             let span = source_value_span(raw, index)?;
@@ -432,6 +444,55 @@ mod tests {
     fn same_body_does_not_rewrite() {
         let out = replace_cell_source(NOTEBOOK, "load", "import pandas\n").unwrap();
         assert_eq!(out, NOTEBOOK);
+    }
+
+    #[test]
+    fn string_or_string_array_already_equal_is_not_rewritten() {
+        let as_string = r#"{"cells":[{"id":"a","cell_type":"code","source":"keep\n"}]}"#;
+        assert_eq!(
+            replace_cell_source(as_string, "a", "keep\n").unwrap(),
+            as_string
+        );
+        let as_array = r#"{"cells":[{"id":"a","cell_type":"code","source":["keep\n","x"]}]}"#;
+        assert_eq!(
+            replace_cell_source(as_array, "a", "keep\nx").unwrap(),
+            as_array
+        );
+        let empty_string = r#"{"cells":[{"id":"a","cell_type":"code","source":""}]}"#;
+        assert_eq!(
+            replace_cell_source(empty_string, "a", "").unwrap(),
+            empty_string
+        );
+        let empty_array = r#"{"cells":[{"id":"a","cell_type":"code","source":[]}]}"#;
+        assert_eq!(
+            replace_cell_source(empty_array, "a", "").unwrap(),
+            empty_array
+        );
+    }
+
+    #[test]
+    fn partial_source_array_is_rewritten_when_string_parts_match() {
+        let raw = r#"{"cells":[{"id":"a","cell_type":"code","source":["keep\n",1]}]}"#;
+        let out = replace_cell_source(raw, "a", "keep\n").unwrap();
+        assert_ne!(out, raw);
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["cells"][0]["source"], serde_json::json!(["keep\n"]));
+        assert_eq!(v["cells"][0]["id"], "a");
+        assert_eq!(v["cells"][0]["cell_type"], "code");
+    }
+
+    #[test]
+    fn missing_source_is_invalid_input_for_empty_and_nonempty_body() {
+        let raw = r#"{"cells":[{"id":"a","cell_type":"code"}]}"#;
+        for body in ["", "keep\n"] {
+            let err = replace_cell_source(raw, "a", body).unwrap_err();
+            let typed = err.downcast_ref::<InvalidInputError>().unwrap();
+            assert!(
+                typed.msg.contains("notebook cell has no source field"),
+                "{body}: {}",
+                typed.msg
+            );
+        }
     }
 
     #[test]

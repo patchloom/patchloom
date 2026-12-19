@@ -1236,6 +1236,12 @@ fn ast_list_html_script_and_css_rule() {
         bare.content, ".btn { color: red; }\n.button-icon { color: blue; }\n",
         "bare class rename must not create .btn-icon"
     );
+    let dotted_new =
+        crate::ast::rename::rename_in_source(css, "button", ".btn", css_lang).expect("css grammar");
+    assert_eq!(
+        dotted_new.content, ".btn { color: red; }\n.button-icon { color: blue; }\n",
+        "class_name nodes omit the leading dot, so a replacement of .btn must not become ..btn"
+    );
 
     assert_eq!(Language::from_extension("md"), Language::Markdown);
     assert_eq!(
@@ -1258,6 +1264,15 @@ fn ast_rename_html_tag_leaves_class_and_longer_name() {
         "tag_name div must change, class text and div-item must stay"
     );
     assert_eq!(renamed.replacements, 2);
+
+    let mixed = "<DIV>x</div><division></division>\n";
+    let mixed_renamed =
+        crate::ast::rename::rename_in_source(mixed, "div", "section", lang).expect("html grammar");
+    assert_eq!(
+        mixed_renamed.content, "<section>x</section><division></division>\n",
+        "DIV and div both match; division does not; replacement keeps the given spelling"
+    );
+    assert_eq!(mixed_renamed.replacements, 2);
 }
 
 #[test]

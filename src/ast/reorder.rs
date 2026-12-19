@@ -278,7 +278,10 @@ pub fn parse_strategy(value: &serde_json::Value) -> anyhow::Result<ReorderStrate
             "reverse" => Ok(ReorderStrategy::Reverse),
             "kind-first" | "kind_first" => Ok(ReorderStrategy::KindFirst),
             other => Err(anyhow::Error::new(crate::exit::InvalidInputError {
-                msg: format!("unknown reorder strategy: '{other}'"),
+                msg: format!(
+                    "unknown reorder strategy: '{other}'; allowed: alphabetical, reverse, \
+                     kind-first (alias kind_first), or a JSON array of symbol names"
+                ),
             })),
         },
         serde_json::Value::Array(arr) => {
@@ -452,7 +455,12 @@ mod tests {
     #[test]
     fn parse_strategy_unknown_string() {
         let v = serde_json::json!("bogus");
-        parse_strategy(&v).expect_err("expected error");
+        let err = parse_strategy(&v).expect_err("expected error");
+        let text = err.to_string();
+        assert!(text.contains("bogus"), "{text}");
+        assert!(text.contains("alphabetical"), "{text}");
+        assert!(text.contains("reverse"), "{text}");
+        assert!(text.contains("kind-first"), "{text}");
     }
 
     #[test]

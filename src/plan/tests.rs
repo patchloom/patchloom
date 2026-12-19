@@ -983,7 +983,16 @@ fn verify_attribute_typo_is_invalid_input() {
     let msg = err.to_string();
     assert!(msg.contains("unknown verify key 'attribute'"), "{msg}");
     assert!(
-        crate::exit::classify_typed_error(&err).is_some(),
+        msg.contains("attr"),
+        "message must name allowed key attr: {msg}"
+    );
+    assert!(
+        msg.contains("kind, attr, check"),
+        "message must list allowed verify keys: {msg}"
+    );
+    assert_eq!(
+        crate::exit::classify_typed_error(&err).map(|(kind, _)| kind),
+        Some("invalid_input"),
         "typo must stay invalid_input: {err:?}"
     );
 }

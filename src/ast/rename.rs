@@ -146,9 +146,22 @@ pub fn rename_in_source(
 }
 
 /// Cheap prefilter: identifier substring only, no parse or rewrite (#2545).
+///
+/// HTML tag rename matches `tag_name` with ASCII case folding, so HTML
+/// lowercases the needle and the source. Every other language stays
+/// byte-exact and is not lowercased.
 #[cfg_attr(not(any(feature = "cli", feature = "mcp")), allow(dead_code))]
-pub(crate) fn source_may_have_rename(source: &str, old_name: &str) -> bool {
-    !old_name.is_empty() && source.contains(old_name)
+pub(crate) fn source_may_have_rename(source: &str, old_name: &str, lang: Language) -> bool {
+    if old_name.is_empty() {
+        return false;
+    }
+    if lang == Language::Html {
+        source
+            .to_ascii_lowercase()
+            .contains(&old_name.to_ascii_lowercase())
+    } else {
+        source.contains(old_name)
+    }
 }
 
 /// One parse: AST rename match, else word-boundary. Timeout fails closed
@@ -205,28 +218,28 @@ fn collect_rename_nodes(
 
     // CSS class selectors are `class_name` nodes (`button`), not the leading dot.
     // Match that text exactly so `.button` does not rewrite `.button-icon`.
+    // Strip one leading `.` from the needle and the replacement. A new name of
+    // `.btn` must splice as `btn`, not `..btn`.
     if lang == Language::Css
         && node.kind() == "class_name"
         && let Ok(text) = node.utf8_text(source.as_bytes())
     {
         let needle = old_name.strip_prefix('.').unwrap_or(old_name);
         if text == needle {
-            let replacement = if old_name.starts_with('.') {
-                new_name.strip_prefix('.').unwrap_or(new_name)
-            } else {
-                new_name
-            };
+            let replacement = new_name.strip_prefix('.').unwrap_or(new_name);
             results.push((node.start_byte(), node.end_byte(), replacement.to_string()));
             return;
         }
     }
 
-    // HTML tag names are `tag_name` nodes, not `identifier`. Without this,
-    // `ast rename` on `.html` leaves `<div>` unchanged.
+    // HTML tag names are `tag_name` nodes, not `identifier`. Compare ASCII
+    // case-insensitively so `<DIV>` and `</div>` both match `div`. Write
+    // `new_name` as given (not a case-preserving transform). A longer name
+    // such as `division` does not match.
     if lang == Language::Html
         && node.kind() == "tag_name"
         && let Ok(text) = node.utf8_text(source.as_bytes())
-        && text == old_name
+        && text.eq_ignore_ascii_case(old_name)
     {
         results.push((node.start_byte(), node.end_byte(), new_name.to_string()));
         return;
@@ -579,6 +592,31 @@ function foo($x) {
             );
         }
         reject_empty_rename_names("foo", "bar").expect("non-empty names");
+    }
+
+    #[test]
+    fn source_may_have_rename_html_ignores_ascii_case() {
+        let source = "<DIV></DIV>";
+        assert!(
+            source_may_have_rename(source, "div", Language::Html),
+            "HTML tag rename folds ASCII case"
+        );
+        assert!(
+            !source_may_have_rename(source, "div", Language::Rust),
+            "non-HTML stays byte-exact when the source only has DIV"
+        );
+        assert!(
+            source_may_have_rename(source, "DIV", Language::Rust),
+            "exact substring still matches"
+        );
+        assert!(
+            source_may_have_rename("<div></div>", "div", Language::Rust),
+            "exact lowercase still matches"
+        );
+        assert!(
+            !source_may_have_rename(source, "", Language::Html),
+            "empty old name is not a match"
+        );
     }
 
     #[test]
