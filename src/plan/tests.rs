@@ -1067,6 +1067,70 @@ fn cargo_lock_does_not_pull_archived_unsafe_libyaml() {
     );
 }
 
+/// errno, quinn-udp, rustix, rustls-platform-verifier, tempfile, and
+/// winapi-util each accept both windows-sys 0.52 and 0.61. Tokio 1.55
+/// depends on windows-link, so `cargo update -p tokio` points those six at
+/// 0.52.0, the copy ring already uses. The lock keeps them on 0.61.2.
+#[test]
+fn cargo_lock_keeps_windows_sys_0_61_on_flexible_crates() {
+    let lock = include_str!("../../Cargo.lock");
+    for (package, version) in [
+        ("errno", "0.3.14"),
+        ("quinn-udp", "0.5.16"),
+        ("rustix", "1.1.6"),
+        ("rustls-platform-verifier", "0.7.0"),
+        ("tempfile", "3.27.0"),
+        ("winapi-util", "0.1.11"),
+    ] {
+        assert_eq!(
+            lock_dep(lock, package, version, "windows-sys"),
+            Some("windows-sys 0.61.2"),
+            "{package} {version}"
+        );
+    }
+    assert_eq!(
+        lock_dep(lock, "ring", "0.17.14", "windows-sys"),
+        Some("windows-sys 0.52.0")
+    );
+    assert_eq!(
+        lock_dep(lock, "tokio", "1.55.0", "windows-link"),
+        Some("windows-link 0.101.0")
+    );
+    assert_eq!(lock_dep(lock, "tokio", "1.55.0", "windows-sys"), None);
+}
+
+fn lock_dep<'a>(lock: &'a str, package: &str, version: &str, prefix: &str) -> Option<&'a str> {
+    let name_line = format!("name = \"{package}\"");
+    let version_line = format!("version = \"{version}\"");
+    for block in lock.split("[[package]]") {
+        let mut matched = false;
+        let mut saw_version = false;
+        let mut in_deps = false;
+        let mut found = None;
+        for raw in block.lines() {
+            let line = raw.trim_end_matches('\r');
+            if line == name_line {
+                matched = true;
+            } else if line == version_line {
+                saw_version = true;
+            } else if line == "dependencies = [" {
+                in_deps = true;
+            } else if in_deps && line == "]" {
+                in_deps = false;
+            } else if in_deps && matched && saw_version {
+                let dep = line.trim().trim_end_matches(',').trim_matches('"');
+                if dep.starts_with(prefix) {
+                    found = Some(dep);
+                }
+            }
+        }
+        if matched && saw_version {
+            return found;
+        }
+    }
+    None
+}
+
 #[test]
 fn parse_plan_yaml_quoted_windows_users_path_is_invalid_input() {
     let yaml =
