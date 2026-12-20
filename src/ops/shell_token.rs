@@ -12,7 +12,11 @@
 //! Windows re-parsers are a separate pair, not entries in that prefix list:
 //! `cmd` / `cmd.exe` with `/c` or `/k`, and `powershell` / `pwsh` (optional `.exe`)
 //! with `-Command`, `-c`, `/Command`, or `/c`. One adjacent command-string quote
-//! is skipped for that pair only.
+//! is skipped for that pair. `bash -c` and `sh -c` peel one command string when
+//! `-c` is its own word. An unquoted script is one word (`bash -c python`
+//! rewrites `python`; `bash -c sudo python` does not). A `"` or `'` is skipped
+//! only when horizontal whitespace separates it from `-c`. `echo` inside that
+//! string stays the command.
 //! It is **not** command position when it is an argument (`uv pip`, `cmd /c echo python`)
 //! or inside a longer word (`pipenv`).
 //!
@@ -26,7 +30,9 @@
 //! Known limitations:
 //! - `cmd /c echo python` does not rewrite `python`. The invocable token is `echo`.
 //! - Quotes are not peeled for `eval` (`eval "pip"` stays a non-match). The quote
-//!   skip applies only after a Windows command flag.
+//!   skip applies only after a Windows command flag or `bash -c` / `sh -c`.
+//! - A flag between the shell name and `-c` is not peeled (`bash -l -c`,
+//!   `bash -lc`). `-c` has to be the token immediately after `bash` or `sh`.
 
 /// Transparent prefixes that may appear before a command without making the
 /// next token an argument.
@@ -167,10 +173,21 @@ pub fn is_command_position(content: &str, start: usize, end: usize) -> bool {
 
         // Before generic `-` flags. `-c` / `-Command` are option flags for every
         // program; peeling them first would forget which shell owned the flag.
-        // Cmd and PowerShell stay off `TRANSPARENT_PREFIXES` so `cmd python`
-        // and `powershell -File python` do not become commands.
+        // Cmd, PowerShell, bash, and sh stay off `TRANSPARENT_PREFIXES`:
+        // `cmd python` and `sh script` are arguments. Only the command flag peels.
+        // Unquoted `bash -c` / `sh -c` runs one word. If that word is already in
+        // `rest`, the candidate is a positional (`bash -c sudo python`). Do not
+        // peel the word, or a later `sh -c`, and then the outer `-c`.
+        if unquoted_bash_c_hides_candidate(rest) {
+            return false;
+        }
         if let Some(peeled) = try_peel_windows_command_reparser(rest) {
             // Equal length would spin the lookback.
+            debug_assert!(peeled.len() < rest.len());
+            rest = peeled;
+            continue;
+        }
+        if let Some(peeled) = try_peel_bash_or_sh_c(rest) {
             debug_assert!(peeled.len() < rest.len());
             rest = peeled;
             continue;
@@ -723,6 +740,284 @@ fn try_peel_windows_command_reparser(rest: &str) -> Option<&str> {
         return Some(peeled);
     }
     None
+}
+
+/// Peel `bash -c` or `sh -c` from the end of `rest`.
+///
+/// Separate from the Windows walker: `-c` is case-sensitive, and `{` is not a
+/// quote. One adjacent `"` or `'` is skipped only when horizontal whitespace
+/// separates it from `-c` (`bash -c "python"`). A glued quote
+/// (`bash -c"python"`) is one shell word, not a command string. `echo` inside
+/// a real command string stays the command.
+fn try_peel_bash_or_sh_c(rest: &str) -> Option<&str> {
+    let rest = trim_hws(rest);
+    // One spaced quote may wrap the command after options (`bash -c -x "python"`).
+    // A quote glued to `-c` is one word and is not stripped.
+    let mut rest = strip_trailing_shell_quote(rest).unwrap_or(rest);
+    rest = trim_hws(rest);
+    loop {
+        if let Some(peeled) = bash_or_sh_before_c(rest) {
+            return Some(peeled);
+        }
+        let (start, token) = last_shell_token(rest)?;
+        if token == "--" || (is_bash_short_option(token) && !bash_short_takes_value(token)) {
+            let next = trim_hws(&rest[..start]);
+            if next.len() >= rest.len() {
+                return None;
+            }
+            rest = next;
+            continue;
+        }
+        // Option value, possibly quoted (`-o "pipefail"`). The candidate is
+        // the command only when that value is already in `rest`.
+        let left = trim_hws(&rest[..start]);
+        let left = strip_spaced_shell_quote(left).map(trim_hws).unwrap_or(left);
+        let (flag_start, flag) = last_shell_token(left)?;
+        if !(is_bash_short_option(flag) && bash_short_takes_value(flag)) {
+            return None;
+        }
+        let next = trim_hws(&left[..flag_start]);
+        if next.len() >= rest.len() {
+            return None;
+        }
+        rest = next;
+    }
+}
+
+/// Drop one trailing quote. A quote glued to `-c` (`bash -c"python"`) stays.
+fn strip_trailing_shell_quote(rest: &str) -> Option<&str> {
+    let bytes = rest.as_bytes();
+    let b = *bytes.last()?;
+    if b != b'"' && b != b'\'' {
+        return None;
+    }
+    if bytes.len() >= 3 && bytes[bytes.len() - 3] == b'-' && bytes[bytes.len() - 2] == b'c' {
+        return None;
+    }
+    Some(&rest[..rest.len() - 1])
+}
+
+/// Drop one trailing `"` or `'` when the byte before it is a space or tab.
+fn strip_spaced_shell_quote(rest: &str) -> Option<&str> {
+    let bytes = rest.as_bytes();
+    let b = *bytes.last()?;
+    if b != b'"' && b != b'\'' {
+        return None;
+    }
+    if bytes.len() < 2 {
+        return None;
+    }
+    let prev = bytes[bytes.len() - 2];
+    if prev != b' ' && prev != b'\t' {
+        return None;
+    }
+    Some(&rest[..rest.len() - 1])
+}
+
+fn bash_or_sh_before_c(rest: &str) -> Option<&str> {
+    let (flag_start, flag) = last_shell_token(rest)?;
+    if flag != "-c" {
+        return None;
+    }
+    let left = trim_hws(&rest[..flag_start]);
+    let (tok_start, token) = last_shell_token(left)?;
+    if !is_bash_or_sh(token) {
+        return None;
+    }
+    let path_start = bash_or_sh_path_start(left, tok_start)?;
+    if path_start >= rest.len() {
+        return None;
+    }
+    Some(&rest[..path_start])
+}
+
+/// Byte index where an unquoted `bash`/`sh` path starts.
+///
+/// `None` when a `:` glues this token to the previous field (`foo:sh`,
+/// `PATH=/usr/bin:/bin/sh`). `:` is not a shell field separator. A single
+/// drive-letter prefix (`C:\Git\bin\sh`) is still part of the path.
+fn bash_or_sh_path_start(left: &str, tok_start: usize) -> Option<usize> {
+    if tok_start > left.len() {
+        return None;
+    }
+    let bytes = left.as_bytes();
+    let mut i = tok_start;
+    while i > 0 {
+        let b = bytes[i - 1];
+        if !b.is_ascii() {
+            return None;
+        }
+        if is_token_char(b) || b == b'\\' || b == b'/' {
+            i -= 1;
+            continue;
+        }
+        if b == b':' {
+            if is_drive_letter_colon(bytes, i) {
+                i -= 1;
+                continue;
+            }
+            return None;
+        }
+        break;
+    }
+    Some(i)
+}
+
+/// `colon_idx` is the index just after `:`. A drive prefix is one letter,
+/// not after `=`, and the next byte is a path separator (`C:\sh`, `C:/sh`).
+/// `C:sh` and `PATH=C:\sh` are not shells.
+fn is_drive_letter_colon(bytes: &[u8], colon_idx: usize) -> bool {
+    if colon_idx < 2 || colon_idx >= bytes.len() {
+        return false;
+    }
+    let next = bytes[colon_idx];
+    if next != b'\\' && next != b'/' {
+        return false;
+    }
+    let letter = bytes[colon_idx - 2];
+    if !letter.is_ascii_alphabetic() {
+        return false;
+    }
+    if colon_idx == 2 {
+        return true;
+    }
+    let before = bytes[colon_idx - 3];
+    before != b'=' && !is_token_char(before) && before != b'\\' && before != b'/' && before != b':'
+}
+
+/// True when an unquoted `bash -c` / `sh -c` already has its command word in
+/// `rest`, so the candidate is only a positional or an option value.
+///
+/// Tokens between `-c` and that word must be bash invocation options (`-x`,
+/// `-e`, `--`, other single-letter flags) or the value of `-o` / `-O`. A
+/// non-option word is the whole command string. Do not recognize another
+/// `sh -c` behind it. A quote means the script is quoted; that path still peels.
+fn unquoted_bash_c_hides_candidate(rest: &str) -> bool {
+    let frag = current_command_fragment(rest);
+    let words: Vec<&str> = frag.split([' ', '\t']).filter(|w| !w.is_empty()).collect();
+    let mut i = 0;
+    while i + 1 < words.len() {
+        if bash_word(words[i]).is_some()
+            && words[i + 1] == "-c"
+            && unquoted_gap_hides(&words[i + 2..])
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Suffix of `rest` after the last command separator. The separator itself is
+/// not included.
+fn current_command_fragment(rest: &str) -> &str {
+    let bytes = rest.as_bytes();
+    let mut i = bytes.len();
+    while i > 0 {
+        if matches!(
+            bytes[i - 1],
+            b'\n' | b'\r' | b'|' | b';' | b'(' | b'`' | b'&'
+        ) {
+            return &rest[i..];
+        }
+        i -= 1;
+    }
+    rest
+}
+
+/// `after` is the words that follow unquoted `bash -c` / `sh -c`.
+///
+/// True when the command string is already one of those words, or the
+/// candidate would be the value of `-o` / `-O` rather than the command.
+fn unquoted_gap_hides(after: &[&str]) -> bool {
+    let mut i = 0;
+    while i < after.len() {
+        let word = after[i];
+        // `"sh` is still `sh`. A quoted non-shell (`"sudo`) is the script.
+        if bash_word(word).is_some() {
+            // A leading quote means this shell is inside the script. An
+            // unquoted `sh` is the whole command string, so later words are
+            // positionals (`bash -c sh -c python`).
+            if word_has_shell_quote(word) && i + 1 < after.len() && after[i + 1] == "-c" {
+                return unquoted_gap_hides(&after[i + 2..]);
+            }
+            return true;
+        }
+        if word_has_shell_quote(word) {
+            return false;
+        }
+        if word == "--" {
+            // `--` ends options. The next word is the command string.
+            return i + 1 < after.len() && !word_has_shell_quote(after[i + 1]);
+        }
+        if is_bash_short_option(word) {
+            if bash_short_takes_value(word) {
+                if i + 1 >= after.len() {
+                    return true;
+                }
+                if word_has_shell_quote(after[i + 1]) {
+                    return false;
+                }
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+fn word_has_shell_quote(word: &str) -> bool {
+    word.as_bytes().contains(&b'"') || word.as_bytes().contains(&b'\'')
+}
+
+/// Invocation cluster bash accepts (`-x`, `-xe`, `-c`). Not `--` and not `-z`.
+///
+/// `c` stays in the set because `bash -c -c` / `bash -c -xc` still run the
+/// following word. `o` and `O` take that word as an option value instead.
+fn is_bash_short_option(token: &str) -> bool {
+    let Some(body) = token.strip_prefix('-') else {
+        return false;
+    };
+    if body.is_empty() || body.starts_with('-') {
+        return false;
+    }
+    body.bytes()
+        .all(|b| b"abefhkmnptuvxBCEHPTilrsDc".contains(&b) || b == b'o' || b == b'O')
+}
+
+/// `-o`, `-O`, and a cluster with `o` or `O` anywhere (`-ox`, `-Ox`) take
+/// the next word. The value letter does not have to be last.
+fn bash_short_takes_value(token: &str) -> bool {
+    let Some(body) = token.strip_prefix('-') else {
+        return false;
+    };
+    !body.starts_with('-') && body.bytes().any(|b| b == b'o' || b == b'O')
+}
+
+/// Shell basename, after one leading quote so `"sh` still matches `sh`.
+fn bash_word(word: &str) -> Option<&str> {
+    let word = word
+        .strip_prefix('"')
+        .or_else(|| word.strip_prefix('\''))
+        .unwrap_or(word);
+    let word = word
+        .strip_suffix('"')
+        .or_else(|| word.strip_suffix('\''))
+        .unwrap_or(word);
+    if is_bash_or_sh(word) {
+        Some(word)
+    } else {
+        None
+    }
+}
+
+fn is_bash_or_sh(token: &str) -> bool {
+    let base = token.rsplit(['/', '\\']).next().unwrap_or(token);
+    let base = base.strip_suffix(".exe").unwrap_or(base);
+    base == "bash" || base == "sh"
 }
 
 fn peel_after_flag(rest: &str, opener: Option<char>) -> Option<&str> {
@@ -1743,6 +2038,141 @@ mod tests {
     }
 
     #[test]
+    fn bash_c_and_sh_c_rewrite_the_inner_program() {
+        let cases = [
+            ("bash -c python script.py\n", "bash -c python3 script.py\n"),
+            ("sh -c python script.py\n", "sh -c python3 script.py\n"),
+            ("sh -c python\n", "sh -c python3\n"),
+            ("cmd /c python script.py\n", "cmd /c python3 script.py\n"),
+            (
+                "bash -c \"python script.py\"\n",
+                "bash -c \"python3 script.py\"\n",
+            ),
+            ("sh -c 'python script.py'\n", "sh -c 'python3 script.py'\n"),
+            ("bash -c\t\"python\"\n", "bash -c\t\"python3\"\n"),
+            ("/bin/sh -c python\n", "/bin/sh -c python3\n"),
+            (
+                "C:\\Git\\bin\\sh -c python\n",
+                "C:\\Git\\bin\\sh -c python3\n",
+            ),
+            (
+                "bash.exe -c python script.py\n",
+                "bash.exe -c python3 script.py\n",
+            ),
+            ("busybox sh -c python\n", "busybox sh -c python3\n"),
+            ("sudo bash -c python\n", "sudo bash -c python3\n"),
+            ("bash -c \"sudo python\"\n", "bash -c \"sudo python3\"\n"),
+            ("bash -c \"sh -c python\"\n", "bash -c \"sh -c python3\"\n"),
+            ("bash -c -x python\n", "bash -c -x python3\n"),
+            ("bash -c -e python\n", "bash -c -e python3\n"),
+            ("sh -c -x python\n", "sh -c -x python3\n"),
+            ("bash -c -- python\n", "bash -c -- python3\n"),
+            (
+                "bash -c -o pipefail python\n",
+                "bash -c -o pipefail python3\n",
+            ),
+            (
+                "bash -c -x \"python script.py\"\n",
+                "bash -c -x \"python3 script.py\"\n",
+            ),
+            ("bash -c -- \"python\"\n", "bash -c -- \"python3\"\n"),
+            (
+                "bash -c -o pipefail \"python\"\n",
+                "bash -c -o pipefail \"python3\"\n",
+            ),
+            (
+                "bash -c -o \"pipefail\" python\n",
+                "bash -c -o \"pipefail\" python3\n",
+            ),
+            (
+                "bash -c -ox pipefail python\n",
+                "bash -c -ox pipefail python3\n",
+            ),
+            (
+                "bash -c -O extglob python\n",
+                "bash -c -O extglob python3\n",
+            ),
+            ("bash -c -xe python\n", "bash -c -xe python3\n"),
+            (
+                "bash -c -xo pipefail python\n",
+                "bash -c -xo pipefail python3\n",
+            ),
+            (
+                "bash -c -Ox extglob python\n",
+                "bash -c -Ox extglob python3\n",
+            ),
+            ("bash -c -xc python\n", "bash -c -xc python3\n"),
+            ("C:/Git/bin/sh -c python\n", "C:/Git/bin/sh -c python3\n"),
+        ];
+        for (input, expected) in cases {
+            let (out, n) = rewrite_python(input);
+            assert_eq!(n, 1, "count input={input:?} out={out:?}");
+            assert_eq!(out, expected, "text input={input:?}");
+        }
+        let (out, n) = rewrite_python("bash -c python && python\n");
+        assert_eq!(n, 2, "out={out:?}");
+        assert_eq!(out, "bash -c python3 && python3\n");
+        let (out, n) = rewrite_python("bash -c sudo && sudo python\n");
+        assert_eq!(n, 1, "out={out:?}");
+        assert_eq!(out, "bash -c sudo && sudo python3\n");
+        let (out, n) = replace_command_position("bash -c -x \"echo python\"\n", "echo", "ECHO");
+        assert_eq!(n, 1, "out={out:?}");
+        assert_eq!(out, "bash -c -x \"ECHO python\"\n");
+        for input in [
+            "bash -c \"echo python\"\n",
+            "sh -c 'echo python'\n",
+            "echo bash -c python\n",
+            "echo sh -c python\n",
+            "sh python\n",
+            "bash python\n",
+            "ssh -c python\n",
+            "sh -C python\n",
+            "eval \"python\"\n",
+            // Glued quote is one word (`-cpython`), not `-c` plus a script.
+            "bash -c\"python\"\n",
+            "sh -c'python'\n",
+            // Unquoted script is one word. Later words are positionals.
+            "bash -c sudo python\n",
+            "sh -c sudo python\n",
+            "sh -c exec python\n",
+            "sh -c command python\n",
+            "sh -c timeout 30 python\n",
+            "sh -c env python\n",
+            "sh -c nice -n 10 python\n",
+            "sh -c eval python\n",
+            "bash -c sh -c python\n",
+            "foo:sh -c python\n",
+            "PATH=/usr/bin:/bin/sh -c python\n",
+            // `{` is not a quote. Basename is case-sensitive. A quoted
+            // program name is not `bash`. `-c` must be its own immediate token.
+            "bash -c {python}\n",
+            "BASH -c python\n",
+            "bash.EXE -c python\n",
+            "\"bash\" -c python\n",
+            "bash -l -c python script.py\n",
+            "bash -lc 'python script.py'\n",
+            // `-o` takes the next word. `--` ends options, so `-x` is the script.
+            "bash -c -o python\n",
+            "bash -c -- -x python\n",
+            "bash -c -x \"echo python\"\n",
+            "bash -c -ox python\n",
+            "bash -c -O python\n",
+            "bash -c -xo python\n",
+            "bash -c -x sudo python\n",
+            "bash -c -z python\n",
+            "C:sh -c python\n",
+            "a:sh -c python\n",
+            "PATH=C:\\sh -c python\n",
+            "bash -c \"sh -c sudo python\"\n",
+            "bash -c 'sh -c exec python'\n",
+        ] {
+            let (out, n) = rewrite_python(input);
+            assert_eq!(n, 0, "rewrote {input:?} -> {out:?}");
+            assert_eq!(out, input, "bytes changed for {input:?}");
+        }
+    }
+
+    #[test]
     fn windows_command_reparser_refusals() {
         let refused = [
             "cmd /c echo python\n",
@@ -1762,8 +2192,6 @@ mod tests {
             "cmd /c python3\n",
             "cmd /c python.exe\n",
             "CMD /C Python\n",
-            "sh -c python\n",
-            "busybox sh -c python\n",
             "eval \"python\"\n",
             "eval \"pip install\"\n",
             "cmd -c python\n",
@@ -1832,12 +2260,12 @@ mod tests {
             "sudo -u uv install\n"
         );
         assert_eq!(
-            replace_command_position("sh -c python\n", "python", "python3").1,
-            0
+            replace_command_position("sh -c python\n", "python", "python3").0,
+            "sh -c python3\n"
         );
         assert_eq!(
-            replace_command_position("busybox sh -c python\n", "python", "python3").1,
-            0
+            replace_command_position("busybox sh -c python\n", "python", "python3").0,
+            "busybox sh -c python3\n"
         );
     }
 
