@@ -5696,6 +5696,40 @@ async fn test_mcp_ast_replace_within_symbol() {
 
 #[tokio::test]
 #[cfg(feature = "ast")]
+async fn test_mcp_ast_replace_kind_without_symbol() {
+    if !has_mcp_support() {
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("lib.rs"),
+        "fn f() {\n    let s = \"foo\";\n    // foo\n}\n",
+    )
+    .unwrap();
+
+    let client = spawn_mcp_client(dir.path()).await;
+    let (is_error, val) = call_tool_value(
+        &client,
+        "ast_replace",
+        serde_json::json!({
+            "path": "lib.rs",
+            "kind": "line_comment",
+            "old": "foo",
+            "new": "bar"
+        }),
+    )
+    .await;
+    assert!(!is_error, "ast_replace kind-only should succeed: {val}");
+
+    let content = fs::read_to_string(dir.path().join("lib.rs")).unwrap();
+    assert!(content.contains("// bar"), "{content}");
+    assert!(content.contains("\"foo\""), "{content}");
+    assert!(!content.contains("// foo"), "{content}");
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+#[cfg(feature = "ast")]
 async fn test_mcp_ast_replace_symbol() {
     if !has_mcp_support() {
         return;

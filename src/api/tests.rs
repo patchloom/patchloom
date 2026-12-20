@@ -7788,6 +7788,58 @@ fn ast_replace_in_symbol_api() {
     );
 }
 
+#[cfg(all(feature = "ast", any(feature = "cli", feature = "files")))]
+#[test]
+fn ast_replace_in_node_kind_api() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("lib.rs");
+    fs::write(&file, "fn f() {\n    let s = \"foo\";\n    // foo\n}\n").unwrap();
+    let result = ast_replace_in_node_kind(
+        &file,
+        "foo",
+        "bar",
+        &AstReplaceInNodeKindOptions {
+            symbol: None,
+            kind: "line_comment".into(),
+            regex: false,
+        },
+        ApplyMode::Apply,
+        None,
+    )
+    .unwrap();
+    assert!(result.changed);
+    assert!(result.applied);
+    let on_disk = fs::read_to_string(&file).unwrap();
+    assert!(on_disk.contains("// bar"), "{on_disk}");
+    assert!(on_disk.contains("\"foo\""), "{on_disk}");
+    assert!(!on_disk.contains("// foo"), "{on_disk}");
+}
+
+#[cfg(all(feature = "ast", any(feature = "cli", feature = "files")))]
+#[test]
+fn ast_replace_in_node_kind_empty_kind_is_invalid_input() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("lib.rs");
+    fs::write(&file, "fn f() {\n    // foo\n}\n").unwrap();
+    let err = ast_replace_in_node_kind(
+        &file,
+        "foo",
+        "bar",
+        &AstReplaceInNodeKindOptions {
+            symbol: None,
+            kind: String::new(),
+            regex: false,
+        },
+        ApplyMode::Preview,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        crate::exit::is_invalid_input(&err),
+        "empty kind must be invalid_input, got {err}"
+    );
+}
+
 #[cfg(feature = "ast")]
 #[test]
 fn ast_rewrite_signature_in_content_structured() {

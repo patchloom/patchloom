@@ -66,6 +66,35 @@ fn test_ast_replace_apply_dispatch() {
 
 #[test]
 #[cfg(feature = "ast")]
+fn test_ast_replace_kind_without_symbol() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("test.rs");
+    fs::write(&file, "fn f() {\n    let s = \"foo\";\n    // foo\n}\n").unwrap();
+
+    patchloom_in(dir.path())
+        .args([
+            "ast",
+            "replace",
+            "test.rs",
+            "--kind",
+            "line_comment",
+            "--old",
+            "foo",
+            "--new",
+            "bar",
+            "--apply",
+        ])
+        .assert()
+        .code(0);
+
+    let content = fs::read_to_string(&file).unwrap();
+    assert!(content.contains("// bar"), "{content}");
+    assert!(content.contains("\"foo\""), "{content}");
+    assert!(!content.contains("// foo"), "{content}");
+}
+
+#[test]
+#[cfg(feature = "ast")]
 fn test_ast_list_basic() {
     let dir = TempDir::new().unwrap();
     let f = dir.path().join("lib.rs");
