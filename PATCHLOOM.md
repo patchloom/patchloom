@@ -259,7 +259,7 @@ Use these names in plans, MCP args, and CLI flags (do not invent alternates):
 | Text/identifier before | `old` | CLI **replace**: positional `OLD` (not `--old`). CLI **ast rename/replace**: `--old`. Plans/MCP: `"old"`. |
 | Text/identifier after | `new` | CLI: `--new`. Plans/MCP: `"new"`. |
 | Doc path into a document | `selector` | CLI positional. Plans/MCP: `"selector"`. |
-| AST rename / replace / read | path first | `ast rename PATH --old X --new Y`; `ast replace PATH SYMBOL --old … --new …` (no `--symbol` flag). `ast replace-symbol PATH --symbol NAME --content TEXT`; `ast delete-symbol PATH --symbol NAME`. `ast insert PATH --content CODE --after SYMBOL`; `ast wrap PATH --wrapper W --symbols a,b`; `ast imports PATH --add I`; `ast rewrite-signature PATH --old NAME --parameters P`. |
+| AST rename / replace / read | path first | `ast rename PATH --old X --new Y`; `ast replace PATH SYMBOL --old … --new …` (no `--symbol` flag; omit SYMBOL when `--kind KIND` limits the edit to that node type). `ast replace-symbol PATH --symbol NAME --content TEXT`; `ast delete-symbol PATH --symbol NAME`. `ast insert PATH --content CODE --after SYMBOL`; `ast wrap PATH --wrapper W --symbols a,b`; `ast imports PATH --add I`; `ast rewrite-signature PATH --old NAME --parameters P`. |
 | AST refs / impact | symbol first | `ast refs SYMBOL PATH` / `ast impact SYMBOL PATH` (no `--name` flag; #1841). |
 | Schema capability filter | `weak` / `medium` / `strong` | `schema --tier` only accepts these (not `small`/`large`). |
 
