@@ -85,7 +85,11 @@ fn test_ast_replace_kind_without_symbol() {
             "--apply",
         ])
         .assert()
-        .code(0);
+        .code(0)
+        .stdout(predicates::str::contains(
+            "replaced in kind 'line_comment' in test.rs",
+        ))
+        .stdout(predicates::str::contains("symbol ''").not());
 
     let content = fs::read_to_string(&file).unwrap();
     assert!(content.contains("// bar"), "{content}");
