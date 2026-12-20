@@ -766,10 +766,7 @@ fn test_tx_guard_allows_patch_apply_within_boundary() {
     .unwrap();
 
     let result = patchloom::cmd::tx::execute_plan_direct(plan, dir.path(), Some(&guard));
-    assert!(
-        result.is_ok(),
-        "patch within boundary should succeed: {result:?}"
-    );
+    result.expect("patch within boundary should succeed");
 }
 
 /// Glob-replace with a PathGuard validates expanded paths at runtime (#1361).
@@ -800,10 +797,7 @@ fn test_tx_guard_allows_glob_replace_within_boundary() {
     .unwrap();
 
     let result = patchloom::cmd::tx::execute_plan_direct(plan, dir.path(), Some(&guard));
-    assert!(
-        result.is_ok(),
-        "glob replace within boundary should succeed: {result:?}"
-    );
+    result.expect("glob replace within boundary should succeed");
 }
 
 #[test]
@@ -11763,10 +11757,10 @@ fn test_tx_ast_extract_to_file_dangling_dest_already_exists() {
         v["error_kind"], "already_exists",
         "dangling dest symlink must refuse extract: {stdout}"
     );
-    assert!(
-        dir.path().join("dest.rs").symlink_metadata().is_ok(),
-        "dangling dest must remain"
-    );
+    dir.path()
+        .join("dest.rs")
+        .symlink_metadata()
+        .expect("dangling dest must remain");
 }
 
 #[test]

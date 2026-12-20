@@ -88,11 +88,9 @@ fn symlink_escaping_workspace() {
 fn nonexistent_file_in_existing_directory() {
     let dir = tempfile::TempDir::new().unwrap();
     let guard = PathGuard::new(dir.path().to_path_buf(), AbsolutePathPolicy::Reject).unwrap();
-    let result = guard.check_path("new_file.txt");
-    assert!(
-        result.is_ok(),
-        "non-existent file with safe ancestor should be allowed"
-    );
+    guard
+        .check_path("new_file.txt")
+        .expect("non-existent file with safe ancestor should be allowed");
 }
 
 #[test]
@@ -305,10 +303,9 @@ fn check_path_entry_rejects_intermediate_parent_symlink_escape() {
     );
     // The outlink entry itself remains an in-workspace name (delete/rename ok).
     let outlink_str = outlink.to_str().expect("utf-8 temp path");
-    assert!(
-        guard.check_path_entry(outlink_str).is_ok(),
-        "entry mode must allow the symlink directory entry itself"
-    );
+    guard
+        .check_path_entry(outlink_str)
+        .expect("entry mode must allow the symlink directory entry itself");
 }
 
 /// `link/../pwned.txt` must not collapse `link` away before following it.
@@ -380,11 +377,9 @@ fn windows_mixed_unc_and_plain_still_contain() {
     let std_canon = std::fs::canonicalize(&abs).unwrap();
     // Even if the raw string has UNC, PathGuard re-canonicalizes with dunce.
     let s = std_canon.to_string_lossy();
-    let ok = guard.check_path(s.as_ref());
-    assert!(
-        ok.is_ok(),
-        "PathGuard must accept std-canonicalized absolute path {s}: {ok:?}"
-    );
+    guard.check_path(s.as_ref()).unwrap_or_else(|e| {
+        panic!("PathGuard must accept std-canonicalized absolute path {s}: {e:?}")
+    });
 }
 
 /// `\\localhost\C$\...` is the same file as `C:\...` (fixrealloop R117/R127).
@@ -454,11 +449,12 @@ fn prefer_openable_path_forward_extended_prefix() {
     );
     let root = dunce::simplified(dir.path());
     let open_simple = dunce::simplified(&open);
-    assert!(
-        open_simple.strip_prefix(root).is_ok(),
-        "openable must stay under temp dir: open={open:?} root={:?}",
-        dir.path()
-    );
+    open_simple.strip_prefix(root).unwrap_or_else(|_| {
+        panic!(
+            "openable must stay under temp dir: open={open:?} root={}",
+            dir.path().display()
+        );
+    });
     assert_eq!(open.file_name().and_then(|n| n.to_str()), Some("t.txt"));
 }
 
@@ -733,12 +729,9 @@ fn builder_allows_literal_tmp_path_unix() {
     let tmp_path = format!("/tmp/patchloom_781_test_{}.txt", std::process::id());
     let _ = std::fs::remove_file(&tmp_path);
     std::fs::write(&tmp_path, "data for 781").unwrap();
-    let res = guard.check_path(&tmp_path);
-    assert!(
-        res.is_ok(),
-        "literal /tmp path must be allowed: {:?}",
-        res.err()
-    );
+    guard
+        .check_path(&tmp_path)
+        .expect("literal /tmp path must be allowed");
     let _ = std::fs::remove_file(&tmp_path);
 }
 
@@ -754,12 +747,9 @@ fn builder_allows_nonexistent_under_literal_tmp() {
 
     let tmp_path = format!("/tmp/patchloom_781_nonexist_{}.txt", std::process::id());
     // do not create it
-    let res = guard.check_path(&tmp_path);
-    assert!(
-        res.is_ok(),
-        "non-existing /tmp path must be allowed via ancestor: {:?}",
-        res.err()
-    );
+    guard
+        .check_path(&tmp_path)
+        .expect("non-existing /tmp path must be allowed via ancestor");
 }
 
 #[test]
@@ -1067,10 +1057,8 @@ fn symlink_loop_extra_root_with_existing_parent_stays_allowed() {
     fs::create_dir(&workspace).unwrap();
     let loop_path = parent.path().join("loop");
     symlink("loop", &loop_path).unwrap();
-    assert!(
-        canonicalize_or_ancestor(&loop_path).is_ok(),
-        "a loop whose parent exists is kept via that ancestor"
-    );
+    canonicalize_or_ancestor(&loop_path)
+        .expect("a loop whose parent exists is kept via that ancestor");
     let guard = PathGuard::builder(workspace)
         .allow_root(&loop_path)
         .build()

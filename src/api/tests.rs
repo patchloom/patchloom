@@ -8590,17 +8590,12 @@ fn find_files_with_symbol_and_batch_compose() {
         None,
     )
     .unwrap();
-    assert!(
-        results.iter().all(|r| r.result.is_ok()),
-        "batch rename failed: {:?}",
-        results
-            .iter()
-            .map(|r| match &r.result {
-                Ok(e) => format!("{}:ok({})", r.path.display(), e.match_count),
-                Err(e) => format!("{}:{:?}", r.path.display(), e.kind),
-            })
-            .collect::<Vec<_>>()
-    );
+    for r in &results {
+        let path = r.path.display().to_string();
+        r.result
+            .as_ref()
+            .unwrap_or_else(|e| panic!("batch rename failed: {path}: {e:?}"));
+    }
     assert!(fs::read_to_string(&a).unwrap().contains("NewType"));
     assert!(fs::read_to_string(&b).unwrap().contains("NewType"));
     assert!(fs::read_to_string(&c).unwrap().contains("Other"));
@@ -8966,11 +8961,12 @@ fn ast_rename_project_discovers_and_renames() {
         "{:?}",
         report.paths_considered
     );
-    assert!(
-        report.results.iter().all(|r| r.result.is_ok()),
-        "rename results: {:?}",
-        report.results
-    );
+    for r in &report.results {
+        let path = r.path.display().to_string();
+        r.result
+            .as_ref()
+            .unwrap_or_else(|e| panic!("rename failed: {path}: {e:?}"));
+    }
     assert!(fs::read_to_string(&a).unwrap().contains("NewType"));
     assert!(fs::read_to_string(&b).unwrap().contains("NewType"));
     assert!(!fs::read_to_string(&empty).unwrap().contains("NewType"));

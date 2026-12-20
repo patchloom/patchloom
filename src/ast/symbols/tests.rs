@@ -1211,12 +1211,12 @@ fn ast_list_html_script_and_css_rule() {
     assert_eq!(Language::from_extension("html"), html_lang);
     assert_eq!(Language::from_extension("htm"), html_lang);
     assert_ne!(html_lang, Language::Unknown);
-    assert!(crate::ast::parse_lang_hint("html").is_ok());
+    crate::ast::parse_lang_hint("html").expect("html hint");
 
     let css = ".button { color: red; }\n.button-icon { color: blue; }\n";
     let css_lang = Language::from_path(std::path::Path::new("app.css"));
     assert_ne!(css_lang, Language::Unknown);
-    assert!(crate::ast::parse_lang_hint("css").is_ok());
+    crate::ast::parse_lang_hint("css").expect("css hint");
     let css_symbols = extract_symbols(css, css_lang);
     let css_names: Vec<&str> = css_symbols.iter().map(|s| s.name.as_str()).collect();
     assert!(

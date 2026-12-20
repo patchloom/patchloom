@@ -1664,10 +1664,7 @@ index e69de29..0000000
         json["error_kind"], "invalid_input",
         "empty-hunk dangling delete must not peel invalid_input: {json}"
     );
-    assert!(
-        fs::symlink_metadata(&dest).is_ok(),
-        "check must not unlink the dangling dest"
-    );
+    fs::symlink_metadata(&dest).expect("check must not unlink the dangling dest");
 
     let apply = Command::cargo_bin("patchloom")
         .unwrap()
@@ -1998,10 +1995,7 @@ index e69de29..0000000
         json["error_kind"], "invalid_input",
         "merge --check empty-hunk dangling delete must not peel invalid_input: {json}"
     );
-    assert!(
-        fs::symlink_metadata(&dest).is_ok(),
-        "merge --check must not unlink the dangling dest"
-    );
+    fs::symlink_metadata(&dest).expect("merge --check must not unlink the dangling dest");
 }
 
 /// Apply when target file is gone: not_found, not STALE/ambiguous.
@@ -2535,10 +2529,7 @@ fn test_patch_begin_patch_delete_symlink_outside_does_not_leak_target() {
         !stdout.contains(PAYLOAD.trim()) && !stderr.contains(PAYLOAD.trim()),
         "preview must not leak outside target: stdout={stdout} stderr={stderr}"
     );
-    assert!(
-        fs::symlink_metadata(&link).is_ok(),
-        "preview must not unlink"
-    );
+    fs::symlink_metadata(&link).expect("preview must not unlink");
     assert_eq!(fs::read_to_string(&secret).unwrap(), PAYLOAD);
 
     Command::cargo_bin("patchloom")
@@ -2592,10 +2583,7 @@ index e69de29..0000000
         !stdout.contains(PAYLOAD.trim()) && !stderr.contains(PAYLOAD.trim()),
         "preview must not leak outside target: stdout={stdout} stderr={stderr}"
     );
-    assert!(
-        fs::symlink_metadata(&link).is_ok(),
-        "preview must not unlink"
-    );
+    fs::symlink_metadata(&link).expect("preview must not unlink");
     assert_eq!(fs::read_to_string(&secret).unwrap(), PAYLOAD);
 
     Command::cargo_bin("patchloom")

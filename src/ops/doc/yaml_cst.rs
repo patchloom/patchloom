@@ -1489,10 +1489,7 @@ items:
     fn yaml_file_after_partial_alias_splice_yaml_edit_ok_serde_fail_returns_none() {
         use std::str::FromStr;
         let spliced = "key: *missing\n";
-        assert!(
-            yaml_edit::YamlFile::from_str(spliced).is_ok(),
-            "fixture must be accepted by yaml-edit"
-        );
+        yaml_edit::YamlFile::from_str(spliced).expect("fixture must be accepted by yaml-edit");
         assert!(
             serde_yaml_ng::from_str::<serde_json::Value>(spliced).is_err(),
             "fixture must be rejected by serde_yaml_ng"
