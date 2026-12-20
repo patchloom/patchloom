@@ -11,6 +11,21 @@ present (applied to the GitHub Release body by the host job). Versioned
 sections below are managed by release-please.
 
 
+## [0.40.0](https://github.com/patchloom/patchloom/compare/patchloom-v0.39.0...patchloom-v0.40.0) (2026-12-19)
+
+
+### Features
+
+* replace text inside one grammar node kind ([#2854](https://github.com/patchloom/patchloom/issues/2854)) ([f69f0da](https://github.com/patchloom/patchloom/commit/f69f0da4870c1c3bac9c12cc7d9898045075d30d)), refs [#2850](https://github.com/patchloom/patchloom/issues/2850)
+
+
+### Bug Fixes
+
+* peel Windows command wrappers and extend signature rewrite ([#2846](https://github.com/patchloom/patchloom/issues/2846)) ([c7ae492](https://github.com/patchloom/patchloom/commit/c7ae4923f4044b1afde36569bd13caf26e57276d))
+* tighten ast rename and search errors, and update toml_edit ([#2851](https://github.com/patchloom/patchloom/issues/2851)) ([65bdfec](https://github.com/patchloom/patchloom/commit/65bdfecdeee7169694814e84fede4485ce79598b))
+* update rmcp to 3.16.0 ([#2852](https://github.com/patchloom/patchloom/issues/2852)) ([1ec0c22](https://github.com/patchloom/patchloom/commit/1ec0c22c21a4696f5e0f78cd876fc5691f0d0740)), refs [#2848](https://github.com/patchloom/patchloom/issues/2848)
+* update tree-sitter-c-sharp to 0.25.0 ([#2853](https://github.com/patchloom/patchloom/issues/2853)) ([1ecbe6a](https://github.com/patchloom/patchloom/commit/1ecbe6aff7c2d3330c58c407199d3b1492c10494)), refs [#2849](https://github.com/patchloom/patchloom/issues/2849)
+
 ## [0.39.0](https://github.com/patchloom/patchloom/compare/patchloom-v0.38.0...patchloom-v0.39.0) (2026-12-15)
 
 
