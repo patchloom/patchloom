@@ -7870,6 +7870,35 @@ fn ast_replace_in_node_kind_miss_names_the_kind() {
     assert_eq!(fs::read(&file).unwrap(), original.as_bytes());
 }
 
+#[cfg(all(feature = "ast", any(feature = "cli", feature = "files")))]
+#[test]
+fn ast_replace_in_node_kind_no_grammar_is_invalid_input() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("notes.txt");
+    let original = b"hello\n";
+    fs::write(&file, original).unwrap();
+    let err = ast_replace_in_node_kind(
+        &file,
+        "hello",
+        "there",
+        &AstReplaceInNodeKindOptions {
+            symbol: None,
+            kind: "line_comment".into(),
+            regex: false,
+        },
+        ApplyMode::Preview,
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(
+        crate::fallback::edit_error_kind(&err),
+        Some(crate::fallback::EditErrorKind::InvalidInput)
+    );
+    let msg = err.to_string();
+    assert!(msg.contains("no grammar"), "{msg}");
+    assert_eq!(fs::read(&file).unwrap(), original);
+}
+
 #[cfg(feature = "ast")]
 #[test]
 fn ast_rewrite_signature_in_content_structured() {

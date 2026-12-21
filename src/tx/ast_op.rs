@@ -323,10 +323,18 @@ pub(crate) fn execute_ast_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::Re
                     };
                     Err(crate::exit::NoMatchError { msg }.into())
                 }
-                None => Err(crate::exit::NoMatchError {
-                    msg: format!("symbol '{}' not found in {}", symbol, path),
+                None => {
+                    if symbol.is_empty() && kind.as_deref().is_some_and(|k| !k.is_empty()) {
+                        Err(anyhow::Error::new(crate::exit::InvalidInputError {
+                            msg: format!("no grammar for {path}"),
+                        }))
+                    } else {
+                        Err(crate::exit::NoMatchError {
+                            msg: format!("symbol '{}' not found in {}", symbol, path),
+                        }
+                        .into())
+                    }
                 }
-                .into()),
             }
         }
 
@@ -1391,5 +1399,45 @@ mod tests {
             fs::read_to_string(&path).unwrap().contains("// foo"),
             "miss must not edit the file"
         );
+    }
+
+    #[test]
+    fn kind_only_no_grammar_is_invalid_input() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("notes.txt");
+        let original = b"hello\n";
+        fs::write(&path, original).unwrap();
+        let plan = crate::plan::Plan {
+            version: crate::plan::SCHEMA_VERSION,
+            cwd: None,
+            operations: vec![crate::plan::Operation::AstReplace {
+                path: "notes.txt".into(),
+                symbol: String::new(),
+                old: "hello".into(),
+                new_text: "there".into(),
+                regex: false,
+                lang: None,
+                kind: Some("line_comment".into()),
+            }],
+            write_policy: None,
+            strict: None,
+            format: None,
+            validate: None,
+            verify: None,
+            for_each: None,
+            agent_preset: false,
+            expected_sha256: None,
+        };
+        let report = crate::tx::execute_plan_direct(plan, dir.path(), None).expect("plan runs");
+        assert!(!report.ok, "{report:?}");
+        assert_eq!(
+            report.error_kind.as_deref(),
+            Some("invalid_input"),
+            "{report:?}"
+        );
+        let msg = report.error.unwrap_or_default();
+        assert!(msg.contains("no grammar"), "{msg}");
+        assert!(!msg.contains("symbol ''"), "{msg}");
+        assert_eq!(fs::read(&path).unwrap(), original);
     }
 }
