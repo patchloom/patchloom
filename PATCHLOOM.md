@@ -580,7 +580,7 @@ flags[!deprecated]              # absent, false, or null
 - `md.dedupe_headings`: Remove later whole sections whose heading text+level already appeared (heading and body until next same-or-higher heading; unique second-section content is discarded).
 - `md.lint_agents`: Lint an AGENTS.md file for common issues.
 - `ast.rename`: AST-aware rename: rename identifiers skipping strings and comments.
-- `ast.replace`: Replace text within a specific symbol's body (AST-scoped).
+- `ast.replace`: Replace text inside one symbol, or inside one node kind when kind is set and symbol is empty (AST-scoped).
 - `ast.replace_symbol`: Replace a whole symbol span, including leading doc comments and attributes, with new source re-indented to the symbol column.
 - `ast.delete_symbol`: Delete a whole symbol span, including leading doc comments and attributes, and collapse surrounding blank lines to one.
 - `ast.rewrite_signature`: Rewrite a function signature with structured fields (visibility, parameters, return_type) or a full new_signature string. Multi-language via tree-sitter.
