@@ -5754,9 +5754,10 @@ async fn test_mcp_ast_replace_kind_miss_names_the_kind() {
     )
     .await;
     assert!(is_error, "kind miss must be an error: {val}");
-    let binding = val.to_string();
-    let text = val.as_str().unwrap_or(&binding);
-    assert!(text.contains("line_comment"), "{text}");
+    assert_eq!(val["error_kind"], "no_matches", "{val}");
+    let err = val["error"].as_str().unwrap_or("");
+    assert!(err.contains("line_comment"), "{val}");
+    assert!(!err.contains("symbol ''"), "{val}");
 
     let content = fs::read_to_string(dir.path().join("lib.rs")).unwrap();
     assert!(content.contains("// foo"), "{content}");
