@@ -329,6 +329,94 @@ pub fn ast_replace_in_symbol(
     Ok(result)
 }
 
+/// Options for [`ast_replace_in_node_kind`].
+#[derive(Debug, Clone)]
+pub struct AstReplaceInNodeKindOptions {
+    /// Limit the walk to this symbol. `None` or empty covers the file.
+    pub symbol: Option<String>,
+    /// Tree-sitter node type. Empty is `invalid_input`.
+    pub kind: String,
+    /// Use regex mode for `old`.
+    pub regex: bool,
+}
+
+/// Replace `old` with `new` only inside tree-sitter nodes of `opts.kind`.
+///
+/// Zero hits and a missing symbol are `NoMatch`. An empty kind or pattern
+/// is `invalid_input`.
+#[cfg(all(feature = "ast", any(feature = "cli", feature = "files")))]
+pub fn ast_replace_in_node_kind(
+    path: &Path,
+    old: &str,
+    new: &str,
+    opts: &AstReplaceInNodeKindOptions,
+    mode: ApplyMode,
+    guard: Option<&PathGuard>,
+) -> anyhow::Result<EditResult> {
+    let display = path.to_string_lossy().into_owned();
+    let abs = super::library_abs_path(path, guard)?;
+    let path = abs.as_path();
+    let original = crate::files::load_text_strict(path, &display).map_err(|e| {
+        if crate::exit::is_load_text_strict_fail(&e) || crate::exit::is_io_not_found(&e) {
+            return e;
+        }
+        EditError::new(EditErrorKind::OperationFailed, e.to_string()).into()
+    })?;
+    let lang = Language::from_path(path);
+    let symbol = opts.symbol.as_deref().filter(|s| !s.is_empty());
+    let replaced = match ast_replace::replace_in_node_kind(
+        &original, symbol, &opts.kind, old, new, opts.regex, lang,
+    ) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            let (kind_err, msg) = match symbol {
+                Some(name) => (
+                    EditErrorKind::NoMatch,
+                    format!("symbol `{name}` not found in {display}"),
+                ),
+                None => (
+                    EditErrorKind::InvalidInput,
+                    format!("no grammar for {display}"),
+                ),
+            };
+            return Err(EditError::new(kind_err, msg).into());
+        }
+        Err(e) => {
+            if crate::exit::is_parse_timeout(&e) || crate::exit::is_invalid_input(&e) {
+                return Err(e);
+            }
+            return Err(EditError::new(EditErrorKind::OperationFailed, e.to_string()).into());
+        }
+    };
+    if replaced.replacements == 0 {
+        let msg = match symbol {
+            Some(name) => format!(
+                "no matches for `{old}` in kind `{}` in symbol `{name}` in {display}",
+                opts.kind
+            ),
+            None => format!(
+                "no matches for `{old}` in kind `{}` in {display}",
+                opts.kind
+            ),
+        };
+        return Err(EditError::new(EditErrorKind::NoMatch, msg).into());
+    }
+    let policy = WritePolicy::default();
+    let (applied, backup_session) = write_if_apply(path, &replaced.content, mode, &policy, guard)?;
+    let mut result = super::build_edit_result(
+        &display,
+        original,
+        replaced.content,
+        applied,
+        "ast.replace_in_node_kind",
+        None,
+    );
+    result.backup_session = backup_session;
+    result.match_count = replaced.replacements;
+    result.match_mode = Some(super::MatchMode::Exact);
+    Ok(result)
+}
+
 /// Options for [`find_files_with_symbol`] (#1664).
 #[derive(Debug, Clone, Default)]
 pub struct SymbolSearchOptions {

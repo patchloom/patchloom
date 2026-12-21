@@ -399,6 +399,8 @@ pub enum Operation {
         /// File to replace in.
         path: String,
         /// Symbol name to scope the replacement to.
+        /// Empty covers the whole file when `kind` is set.
+        #[serde(default)]
         symbol: String,
         /// Text or pattern to find within the symbol body.
         #[serde(alias = "from")]

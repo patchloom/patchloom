@@ -259,7 +259,7 @@ Use these names in plans, MCP args, and CLI flags (do not invent alternates):
 | Text/identifier before | `old` | CLI **replace**: positional `OLD` (not `--old`). CLI **ast rename/replace**: `--old`. Plans/MCP: `"old"`. |
 | Text/identifier after | `new` | CLI: `--new`. Plans/MCP: `"new"`. |
 | Doc path into a document | `selector` | CLI positional. Plans/MCP: `"selector"`. |
-| AST rename / replace / read | path first | `ast rename PATH --old X --new Y`; `ast replace PATH SYMBOL --old … --new …` (no `--symbol` flag). `ast replace-symbol PATH --symbol NAME --content TEXT`; `ast delete-symbol PATH --symbol NAME`. `ast insert PATH --content CODE --after SYMBOL`; `ast wrap PATH --wrapper W --symbols a,b`; `ast imports PATH --add I`; `ast rewrite-signature PATH --old NAME --parameters P`. |
+| AST rename / replace / read | path first | `ast rename PATH --old X --new Y`; `ast replace PATH SYMBOL --old … --new …` (no `--symbol` flag; omit SYMBOL when `--kind KIND` limits the edit to that node type). `ast replace-symbol PATH --symbol NAME --content TEXT`; `ast delete-symbol PATH --symbol NAME`. `ast insert PATH --content CODE --after SYMBOL`; `ast wrap PATH --wrapper W --symbols a,b`; `ast imports PATH --add I`; `ast rewrite-signature PATH --old NAME --parameters P`. |
 | AST refs / impact | symbol first | `ast refs SYMBOL PATH` / `ast impact SYMBOL PATH` (no `--name` flag; #1841). |
 | Schema capability filter | `weak` / `medium` / `strong` | `schema --tier` only accepts these (not `small`/`large`). |
 
@@ -580,7 +580,7 @@ flags[!deprecated]              # absent, false, or null
 - `md.dedupe_headings`: Remove later whole sections whose heading text+level already appeared (heading and body until next same-or-higher heading; unique second-section content is discarded).
 - `md.lint_agents`: Lint an AGENTS.md file for common issues.
 - `ast.rename`: AST-aware rename: rename identifiers skipping strings and comments.
-- `ast.replace`: Replace text within a specific symbol's body (AST-scoped).
+- `ast.replace`: Replace text inside one symbol, or inside one node kind when kind is set and symbol is empty (AST-scoped).
 - `ast.replace_symbol`: Replace a whole symbol span, including leading doc comments and attributes, with new source re-indented to the symbol column.
 - `ast.delete_symbol`: Delete a whole symbol span, including leading doc comments and attributes, and collapse surrounding blank lines to one.
 - `ast.rewrite_signature`: Rewrite a function signature with structured fields (visibility, parameters, return_type) or a full new_signature string. Multi-language via tree-sitter.

@@ -2654,10 +2654,9 @@ fn file_delete_dotdot_through_dir_symlink_removes_resolved_entry() {
         crate::containment::safe_canonicalize(&inside).unwrap()
     );
     let guard = PathGuard::new(proj.clone(), AbsolutePathPolicy::Reject).unwrap();
-    assert!(
-        guard.check_path_entry(&rel).is_ok(),
-        "guard must allow the spelling"
-    );
+    guard
+        .check_path_entry(&rel)
+        .expect("guard must allow the spelling");
     let plan: crate::plan::Plan = serde_json::from_value(serde_json::json!({
         "version": 1,
         "operations": [{"op": "file.delete", "path": rel}]

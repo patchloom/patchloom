@@ -66,6 +66,117 @@ fn test_ast_replace_apply_dispatch() {
 
 #[test]
 #[cfg(feature = "ast")]
+fn test_ast_replace_kind_without_symbol() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("test.rs");
+    fs::write(&file, "fn f() {\n    let s = \"foo\";\n    // foo\n}\n").unwrap();
+
+    patchloom_in(dir.path())
+        .args([
+            "ast",
+            "replace",
+            "test.rs",
+            "--kind",
+            "line_comment",
+            "--old",
+            "foo",
+            "--new",
+            "bar",
+            "--apply",
+        ])
+        .assert()
+        .code(0)
+        .stdout(predicates::str::contains(
+            "replaced in kind 'line_comment' in test.rs",
+        ))
+        .stdout(predicates::str::contains("symbol ''").not());
+
+    let content = fs::read_to_string(&file).unwrap();
+    assert!(content.contains("// bar"), "{content}");
+    assert!(content.contains("\"foo\""), "{content}");
+    assert!(!content.contains("// foo"), "{content}");
+}
+
+#[test]
+#[cfg(feature = "ast")]
+fn test_ast_replace_kind_miss_names_the_kind() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("test.rs");
+    let original = "fn f() {\n    let s = \"foo\";\n    // foo\n}\n";
+    fs::write(&file, original).unwrap();
+
+    let output = patchloom_in(dir.path())
+        .args([
+            "--json",
+            "ast",
+            "replace",
+            "test.rs",
+            "--kind",
+            "line_comment",
+            "--old",
+            "missing",
+            "--new",
+            "bar",
+        ])
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["error_kind"], "no_matches", "{json}");
+    let err = json["error"].as_str().unwrap_or("");
+    assert!(err.contains("line_comment"), "{json}");
+    assert!(!err.contains("symbol ''"), "{json}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
+}
+
+#[test]
+#[cfg(feature = "ast")]
+fn test_ast_replace_kind_no_grammar_is_invalid_input() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("notes.txt");
+    let original = "hello\n";
+    fs::write(&file, original).unwrap();
+
+    let output = patchloom_in(dir.path())
+        .args([
+            "--json",
+            "ast",
+            "replace",
+            "notes.txt",
+            "--kind",
+            "line_comment",
+            "--old",
+            "hello",
+            "--new",
+            "there",
+        ])
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["error_kind"], "invalid_input", "{json}");
+    let err = json["error"].as_str().unwrap_or("");
+    assert!(err.contains("no grammar"), "{json}");
+    assert!(!err.contains("symbol ''"), "{json}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
+}
+
+#[test]
+#[cfg(feature = "ast")]
 fn test_ast_list_basic() {
     let dir = TempDir::new().unwrap();
     let f = dir.path().join("lib.rs");

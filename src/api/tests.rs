@@ -7788,6 +7788,117 @@ fn ast_replace_in_symbol_api() {
     );
 }
 
+#[cfg(all(feature = "ast", any(feature = "cli", feature = "files")))]
+#[test]
+fn ast_replace_in_node_kind_api() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("lib.rs");
+    fs::write(&file, "fn f() {\n    let s = \"foo\";\n    // foo\n}\n").unwrap();
+    let result = ast_replace_in_node_kind(
+        &file,
+        "foo",
+        "bar",
+        &AstReplaceInNodeKindOptions {
+            symbol: None,
+            kind: "line_comment".into(),
+            regex: false,
+        },
+        ApplyMode::Apply,
+        None,
+    )
+    .unwrap();
+    assert!(result.changed);
+    assert!(result.applied);
+    let on_disk = fs::read_to_string(&file).unwrap();
+    assert!(on_disk.contains("// bar"), "{on_disk}");
+    assert!(on_disk.contains("\"foo\""), "{on_disk}");
+    assert!(!on_disk.contains("// foo"), "{on_disk}");
+}
+
+#[cfg(all(feature = "ast", any(feature = "cli", feature = "files")))]
+#[test]
+fn ast_replace_in_node_kind_empty_kind_is_invalid_input() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("lib.rs");
+    fs::write(&file, "fn f() {\n    // foo\n}\n").unwrap();
+    let err = ast_replace_in_node_kind(
+        &file,
+        "foo",
+        "bar",
+        &AstReplaceInNodeKindOptions {
+            symbol: None,
+            kind: String::new(),
+            regex: false,
+        },
+        ApplyMode::Preview,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        crate::exit::is_invalid_input(&err),
+        "empty kind must be invalid_input, got {err}"
+    );
+}
+
+#[cfg(all(feature = "ast", any(feature = "cli", feature = "files")))]
+#[test]
+fn ast_replace_in_node_kind_miss_names_the_kind() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("lib.rs");
+    let original = "fn f() {\n    let s = \"foo\";\n    // foo\n}\n";
+    fs::write(&file, original).unwrap();
+    let err = ast_replace_in_node_kind(
+        &file,
+        "missing",
+        "bar",
+        &AstReplaceInNodeKindOptions {
+            symbol: None,
+            kind: "line_comment".into(),
+            regex: false,
+        },
+        ApplyMode::Preview,
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(
+        crate::fallback::edit_error_kind(&err),
+        Some(crate::fallback::EditErrorKind::NoMatch)
+    );
+    let msg = err.to_string();
+    assert!(msg.contains("line_comment"), "{msg}");
+    assert!(!msg.contains("symbol ''"), "{msg}");
+    assert_eq!(fs::read(&file).unwrap(), original.as_bytes());
+}
+
+#[cfg(all(feature = "ast", any(feature = "cli", feature = "files")))]
+#[test]
+fn ast_replace_in_node_kind_no_grammar_is_invalid_input() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("notes.txt");
+    let original = b"hello\n";
+    fs::write(&file, original).unwrap();
+    let err = ast_replace_in_node_kind(
+        &file,
+        "hello",
+        "there",
+        &AstReplaceInNodeKindOptions {
+            symbol: None,
+            kind: "line_comment".into(),
+            regex: false,
+        },
+        ApplyMode::Preview,
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(
+        crate::fallback::edit_error_kind(&err),
+        Some(crate::fallback::EditErrorKind::InvalidInput)
+    );
+    let msg = err.to_string();
+    assert!(msg.contains("no grammar"), "{msg}");
+    assert_eq!(fs::read(&file).unwrap(), original);
+}
+
 #[cfg(feature = "ast")]
 #[test]
 fn ast_rewrite_signature_in_content_structured() {
@@ -8538,17 +8649,12 @@ fn find_files_with_symbol_and_batch_compose() {
         None,
     )
     .unwrap();
-    assert!(
-        results.iter().all(|r| r.result.is_ok()),
-        "batch rename failed: {:?}",
-        results
-            .iter()
-            .map(|r| match &r.result {
-                Ok(e) => format!("{}:ok({})", r.path.display(), e.match_count),
-                Err(e) => format!("{}:{:?}", r.path.display(), e.kind),
-            })
-            .collect::<Vec<_>>()
-    );
+    for r in &results {
+        let path = r.path.display().to_string();
+        r.result
+            .as_ref()
+            .unwrap_or_else(|e| panic!("batch rename failed: {path}: {e:?}"));
+    }
     assert!(fs::read_to_string(&a).unwrap().contains("NewType"));
     assert!(fs::read_to_string(&b).unwrap().contains("NewType"));
     assert!(fs::read_to_string(&c).unwrap().contains("Other"));
@@ -8914,11 +9020,12 @@ fn ast_rename_project_discovers_and_renames() {
         "{:?}",
         report.paths_considered
     );
-    assert!(
-        report.results.iter().all(|r| r.result.is_ok()),
-        "rename results: {:?}",
-        report.results
-    );
+    for r in &report.results {
+        let path = r.path.display().to_string();
+        r.result
+            .as_ref()
+            .unwrap_or_else(|e| panic!("rename failed: {path}: {e:?}"));
+    }
     assert!(fs::read_to_string(&a).unwrap().contains("NewType"));
     assert!(fs::read_to_string(&b).unwrap().contains("NewType"));
     assert!(!fs::read_to_string(&empty).unwrap().contains("NewType"));

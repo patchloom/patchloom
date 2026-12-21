@@ -504,7 +504,7 @@ const AST_OPERATION_REGISTRY: &[OpMeta] = &[
     },
     OpMeta {
         name: "ast.replace",
-        description: "Replace text within a specific symbol's body (AST-scoped).",
+        description: "Replace text inside one symbol, or inside one node kind when kind is set and symbol is empty (AST-scoped).",
         tier: Tier::Medium,
         examples: &[(
             "Replace a constant inside a function",

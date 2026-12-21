@@ -247,7 +247,7 @@ AST tools so `list_tools` stays honest about what is callable.
 | `ast_map` | Generate a ranked repository map using PageRank over the symbol reference graph. Token-budget-aware output. |
 | `ast_diff` | Structural diff between two versions of a file. Shows added, removed, and modified symbols. |
 | `ast_impact` | Transitive impact analysis: trace the reference graph to find all dependents of a symbol. |
-| `ast_replace` | Replace text only within a specific symbol's body using AST scoping. |
+| `ast_replace` | Replace text inside one symbol, or inside one tree-sitter node kind when `kind` is set and `symbol` is omitted. |
 | `ast_replace_symbol` | Replace a whole symbol span, including leading docs and attributes, with new source. |
 | `ast_delete_symbol` | Delete a whole symbol span, including leading docs and attributes, and collapse surrounding blank lines. |
 | `ast_insert` | Insert code before/after a symbol or inside a container (module, class, impl block). |

@@ -4160,10 +4160,9 @@ mod regression {
         let reparsed: serde_json::Value = serde_yaml_ng::from_str(&result).unwrap();
         assert_eq!(reparsed, new, "serialized YAML must match target: {result}");
         // Must also be parseable by yaml_edit (the CST library used by doc_set).
-        assert!(
-            result.parse::<yaml_edit::YamlFile>().is_ok(),
-            "result must be parseable by yaml_edit for subsequent doc_set: {result}"
-        );
+        result
+            .parse::<yaml_edit::YamlFile>()
+            .unwrap_or_else(|e| panic!("yaml_edit must parse the doc_set body: {e}: {result}"));
         // After the append, a subsequent set on a different path must succeed.
         // This simulates the #972 scenario: doc_append then doc_set.
         let mut final_val = new.clone();

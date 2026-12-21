@@ -801,10 +801,10 @@ fn test_undo_preview_and_apply_created_dest_symlink_is_invalid_input() {
     assert_undo_dest_non_regular_invalid(&dir, false);
     assert_undo_dest_non_regular_invalid(&dir, true);
 
-    assert!(
-        dir.path().join("new.txt").symlink_metadata().is_ok(),
-        "must not follow or replace a dest symlink"
-    );
+    dir.path()
+        .join("new.txt")
+        .symlink_metadata()
+        .expect("must not follow or replace a dest symlink");
     let sessions_after = backup_session_dirs(dir.path());
     assert_eq!(
         sessions_after, sessions_before,

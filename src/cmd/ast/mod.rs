@@ -34,7 +34,7 @@ pub enum AstCommand {
     Deps(query::DepsArgs),
     /// Generate a ranked repository map (PageRank).
     Map(query::MapArgs),
-    /// Replace text only within a specific symbol's body.
+    /// Replace text inside one symbol, or inside one node kind when --kind is set.
     Replace(mutate::ReplaceArgs),
     /// Replace a whole symbol span (including leading docs and attributes).
     ReplaceSymbol(mutate::ReplaceSymbolArgs),

@@ -620,7 +620,8 @@ fn default_impact_depth() -> usize {
 pub(crate) struct AstReplaceParams {
     /// File containing the symbol (relative to working directory).
     pub path: String,
-    /// Symbol name to scope the replacement to.
+    /// Symbol name to scope the replacement to. Empty covers the whole file when `kind` is set.
+    #[serde(default)]
     pub symbol: String,
     /// Text or regex pattern to find.
     /// Alias `from` accepted because agents often emit that name (LLM prior).

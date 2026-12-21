@@ -2235,13 +2235,8 @@ mod format_preservation {
             "future_field_from_v2": "some_value",
             "another_future_bool": true
         }"#;
-        let result: Result<WritePolicyOverride, _> = serde_json::from_str(json);
-        assert!(
-            result.is_ok(),
-            "WritePolicyOverride should accept unknown fields for forward compat: {:?}",
-            result.err()
-        );
-        let ov = result.unwrap();
+        let ov: WritePolicyOverride = serde_json::from_str(json)
+            .expect("WritePolicyOverride should accept unknown fields for forward compat");
         assert_eq!(ov.ensure_final_newline, Some(true));
     }
 

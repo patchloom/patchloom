@@ -1652,7 +1652,7 @@ impl PatchloomService {
     }
 
     #[tool(
-        description = "Replace text only within a specific symbol's body using AST scoping. Precise: only changes code inside the named symbol, leaving everything else untouched. Example: {\"path\": \"src/lib.rs\", \"symbol\": \"parse_config\", \"old\": \"unwrap()\", \"new\": \"expect(\\\"parse failed\\\")\"}"
+        description = "Replace text inside one named symbol, or inside one node kind when kind is set and symbol is omitted. Example: {\"path\": \"src/lib.rs\", \"kind\": \"line_comment\", \"old\": \"foo\", \"new\": \"bar\"}"
     )]
     async fn ast_replace(
         &self,

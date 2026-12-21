@@ -70,10 +70,9 @@ fn file_bytes_dotdot_through_dir_symlink_stays_inside() {
         lexical.display()
     );
     let guard = PathGuard::new(proj.clone(), AbsolutePathPolicy::Reject).unwrap();
-    assert!(
-        guard.check_path(rel.to_str().unwrap()).is_ok(),
-        "guard must allow the resolved path"
-    );
+    guard
+        .check_path(rel.to_str().unwrap())
+        .expect("guard must allow the resolved path");
 
     let err = file_create_bytes(&rel, b"new", false, ApplyMode::Apply, Some(&guard)).unwrap_err();
     assert!(
@@ -217,7 +216,9 @@ fn file_delete_dotdot_through_dir_symlink_removes_resolved_file() {
     }
     std::fs::write(&lexical, b"decoy").unwrap();
     let guard = PathGuard::new(proj.clone(), AbsolutePathPolicy::Reject).unwrap();
-    assert!(guard.check_path_entry(rel.to_str().unwrap()).is_ok());
+    guard
+        .check_path_entry(rel.to_str().unwrap())
+        .expect("guard must allow the entry spelling");
 
     let deleted = file_delete(&rel, ApplyMode::Apply, Some(&guard)).unwrap();
     assert!(deleted.applied, "{deleted:?}");

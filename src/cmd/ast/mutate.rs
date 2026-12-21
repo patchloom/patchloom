@@ -232,10 +232,21 @@ pub struct ReplaceArgs {
     pub write: crate::cli::global::WriteFlags,
 }
 
+fn ast_replace_scope(symbol: &str, kind: Option<&str>) -> String {
+    match (symbol.is_empty(), kind.filter(|k| !k.is_empty())) {
+        (false, Some(kind_name)) => format!("kind '{kind_name}' in symbol '{symbol}'"),
+        (true, Some(kind_name)) => format!("kind '{kind_name}'"),
+        _ => format!("symbol '{symbol}'"),
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct AstReplaceOutput {
     ok: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
     symbol: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     replacements: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -286,12 +297,14 @@ pub(super) fn run_replace(args: ReplaceArgs, global: &GlobalFlags) -> anyhow::Re
         new_text: args.new_text.clone(),
         regex: args.regex,
         lang: args.lang.clone(),
-        kind,
+        kind: kind.clone(),
     };
 
     let symbol = args.symbol.clone().unwrap_or_default();
-    let check_msg = format!("would replace in symbol '{symbol}' in {}", args.path);
-    let apply_msg = format!("replaced in symbol '{symbol}' in {}", args.path);
+    let scope = ast_replace_scope(&symbol, kind.as_deref());
+    let check_msg = format!("would replace in {scope} in {}", args.path);
+    let apply_msg = format!("replaced in {scope} in {}", args.path);
+    let kind_for_out = kind;
 
     match run_write_op(
         op,
@@ -299,6 +312,7 @@ pub(super) fn run_replace(args: ReplaceArgs, global: &GlobalFlags) -> anyhow::Re
         |phase, diff, _backup| AstReplaceOutput {
             ok: true,
             symbol: symbol.clone(),
+            kind: kind_for_out.clone(),
             replacements: None, // tx engine doesn't expose count
             diff,
             applied: phase.applied_flag(),

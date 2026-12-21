@@ -1367,8 +1367,7 @@ mod format_preservation {
     #[test]
     fn doubled_setext_underline_does_not_panic() {
         let content = "Foo\n---\n---\n";
-        let result = replace_section_in(content, "Foo", "x");
-        assert!(result.is_ok(), "{result:?}");
+        replace_section_in(content, "Foo", "x").expect("doubled setext underline");
     }
 
     #[test]
