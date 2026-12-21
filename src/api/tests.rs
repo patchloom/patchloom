@@ -7840,6 +7840,36 @@ fn ast_replace_in_node_kind_empty_kind_is_invalid_input() {
     );
 }
 
+#[cfg(all(feature = "ast", any(feature = "cli", feature = "files")))]
+#[test]
+fn ast_replace_in_node_kind_miss_names_the_kind() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("lib.rs");
+    let original = "fn f() {\n    let s = \"foo\";\n    // foo\n}\n";
+    fs::write(&file, original).unwrap();
+    let err = ast_replace_in_node_kind(
+        &file,
+        "missing",
+        "bar",
+        &AstReplaceInNodeKindOptions {
+            symbol: None,
+            kind: "line_comment".into(),
+            regex: false,
+        },
+        ApplyMode::Preview,
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(
+        crate::fallback::edit_error_kind(&err),
+        Some(crate::fallback::EditErrorKind::NoMatch)
+    );
+    let msg = err.to_string();
+    assert!(msg.contains("line_comment"), "{msg}");
+    assert!(!msg.contains("symbol ''"), "{msg}");
+    assert_eq!(fs::read(&file).unwrap(), original.as_bytes());
+}
+
 #[cfg(feature = "ast")]
 #[test]
 fn ast_rewrite_signature_in_content_structured() {

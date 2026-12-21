@@ -5730,6 +5730,42 @@ async fn test_mcp_ast_replace_kind_without_symbol() {
 
 #[tokio::test]
 #[cfg(feature = "ast")]
+async fn test_mcp_ast_replace_kind_miss_names_the_kind() {
+    if !has_mcp_support() {
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("lib.rs"),
+        "fn f() {\n    let s = \"foo\";\n    // foo\n}\n",
+    )
+    .unwrap();
+
+    let client = spawn_mcp_client(dir.path()).await;
+    let (is_error, val) = call_tool_value(
+        &client,
+        "ast_replace",
+        serde_json::json!({
+            "path": "lib.rs",
+            "kind": "line_comment",
+            "old": "missing",
+            "new": "bar"
+        }),
+    )
+    .await;
+    assert!(is_error, "kind miss must be an error: {val}");
+    let binding = val.to_string();
+    let text = val.as_str().unwrap_or(&binding);
+    assert!(text.contains("line_comment"), "{text}");
+
+    let content = fs::read_to_string(dir.path().join("lib.rs")).unwrap();
+    assert!(content.contains("// foo"), "{content}");
+    assert!(!content.contains("// bar"), "{content}");
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+#[cfg(feature = "ast")]
 async fn test_mcp_ast_replace_symbol() {
     if !has_mcp_support() {
         return;
