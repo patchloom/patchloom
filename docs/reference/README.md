@@ -1407,9 +1407,9 @@ The operations below are the building blocks inside `operations`.
 <!-- ref:tx-op:ast.replace -->
 ### `ast.replace`
 
-- **What it does:** Performs a scoped text replacement within a single symbol's body. Only the text inside the named symbol is searched and modified; the rest of the file is untouched.
-- **Use when:** You need to change a value, string, or expression inside a specific function or struct without affecting identically-named text in other symbols.
-- **Failure behavior:** Missing symbol exits **3** (`no_matches`) with `error_kind: "no_matches"`.
+- **What it does:** Replaces text inside one named symbol, or inside one tree-sitter node kind when `kind` is set and `symbol` is empty. Text outside that scope is left as it is.
+- **Use when:** You need to change a value inside one function, or limit the edit to a node kind such as `line_comment` and omit the symbol.
+- **Failure behavior:** A missing symbol, or no text in the kind, exits **3** (`no_matches`). The error names the kind when `kind` is set. A kind-only replace on a file with no grammar exits **1** (`invalid_input`) and says `no grammar`. Empty symbol and empty kind is `invalid_input`.
 - **Related:** `replace` (file-level), `ast.rename` (identifier rename)
 
 <!-- ref:tx-op:ast.replace_symbol -->
