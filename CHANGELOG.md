@@ -11,6 +11,14 @@ present (applied to the GitHub Release body by the host job). Versioned
 sections below are managed by release-please.
 
 
+## [0.40.1](https://github.com/patchloom/patchloom/compare/patchloom-v0.40.0...patchloom-v0.40.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* peel the program inside bash -c and sh -c ([#2856](https://github.com/patchloom/patchloom/issues/2856)) ([bf70573](https://github.com/patchloom/patchloom/commit/bf70573772725a14444d2226125f4a4fc86d043d)), refs [#2855](https://github.com/patchloom/patchloom/issues/2855)
+* report kind-only ast replace misses clearly ([#2860](https://github.com/patchloom/patchloom/issues/2860)) ([9b4aa1e](https://github.com/patchloom/patchloom/commit/9b4aa1e999512a7f74f9870416acfde3d62fe117))
+
 ## [0.40.0](https://github.com/patchloom/patchloom/compare/patchloom-v0.39.0...patchloom-v0.40.0) (2026-12-19)
 
 
