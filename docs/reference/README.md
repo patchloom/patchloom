@@ -1409,7 +1409,7 @@ The operations below are the building blocks inside `operations`.
 
 - **What it does:** Replaces text inside one named symbol, or inside one tree-sitter node kind when `kind` is set and `symbol` is empty. Text outside that scope is left as it is.
 - **Use when:** You need to change a value inside one function, or limit the edit to a node kind such as `line_comment` and omit the symbol.
-- **Failure behavior:** A missing symbol, or no text in the kind, exits **3** (`no_matches`). The error names the kind when `kind` is set. A replace with `kind` set on a file with no grammar exits **1** (`invalid_input`) and says `no grammar`, whether or not `symbol` is set. Empty symbol and empty kind is `invalid_input`.
+- **Failure behavior:** A missing symbol, or no text in the kind, exits **3** (`no_matches`). The error names the kind when `kind` is set. A replace on a file with no grammar exits **1** (`invalid_input`) and says `no grammar`. That covers a symbol with no kind, and a kind with or without a symbol. Empty symbol and empty kind is `invalid_input`.
 - **Related:** `replace` (file-level), `ast.rename` (identifier rename)
 
 <!-- ref:tx-op:ast.replace_symbol -->

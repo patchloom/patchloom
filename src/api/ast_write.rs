@@ -266,6 +266,7 @@ pub struct AstReplaceInSymbolOptions {
 /// Supports literal and regex modes via [`AstReplaceInSymbolOptions`].
 /// - Missing symbol → `NoMatch` (message names the symbol)
 /// - Symbol found, zero pattern matches → `NoMatch` (message names the pattern)
+/// - No grammar → `InvalidInput` (`no grammar for` the path), not a missing symbol
 ///
 /// Zero replacements → `NoMatch`. See #1493, #1658.
 #[cfg(all(feature = "ast", any(feature = "cli", feature = "files")))]
@@ -301,6 +302,17 @@ pub fn ast_replace_in_symbol(
             }
             Err(e) => {
                 if crate::exit::is_parse_timeout(&e) {
+                    return Err(e);
+                }
+                if crate::exit::is_invalid_input(&e) {
+                    // Exact helper text only. A regex error can quote `no grammar`.
+                    if ast_replace::is_no_grammar_input(&e, lang) {
+                        return Err(EditError::new(
+                            EditErrorKind::InvalidInput,
+                            format!("no grammar for {display}"),
+                        )
+                        .into());
+                    }
                     return Err(e);
                 }
                 return Err(EditError::new(EditErrorKind::OperationFailed, e.to_string()).into());

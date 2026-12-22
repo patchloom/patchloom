@@ -308,7 +308,24 @@ pub(crate) fn execute_ast_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::Re
                     msg: "ast replace needs a symbol or a kind".into(),
                 }));
             } else {
-                let symbols = tx.extract_symbols_cached(&abs, &content, lang_val)?;
+                // extract_symbols_cached maps NoGrammar to an empty list, and
+                // an empty list is "symbol not found". This file was never searched.
+                let symbols = match tx.parse_ast_cached(&abs, &content, lang_val) {
+                    Ok((tree, _)) => {
+                        crate::ast::symbols::extract_symbols_from_tree(&tree, &content, lang_val)
+                    }
+                    Err(crate::ast::ParseFailure::DeadlineExceeded) => {
+                        return Err(crate::exit::ParseTimeoutError {
+                            msg: format!("parse deadline exceeded for {lang_val}"),
+                        }
+                        .into());
+                    }
+                    Err(crate::ast::ParseFailure::NoGrammar) => {
+                        return Err(anyhow::Error::new(crate::exit::InvalidInputError {
+                            msg: format!("no grammar for {path}"),
+                        }));
+                    }
+                };
                 crate::ast::replace::replace_in_symbol_from_symbols(
                     &content, &symbols, symbol, old, new_text, *regex, lang_val,
                 )?
@@ -1448,6 +1465,48 @@ mod tests {
             }
             assert_eq!(fs::read(&path).unwrap(), original);
         }
+    }
+
+    #[test]
+    fn symbol_only_no_grammar_is_invalid_input() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("notes.txt");
+        let original = b"hello\n";
+        fs::write(&path, original).unwrap();
+        let plan = crate::plan::Plan {
+            version: crate::plan::SCHEMA_VERSION,
+            cwd: None,
+            operations: vec![crate::plan::Operation::AstReplace {
+                path: "notes.txt".into(),
+                symbol: "note".into(),
+                old: "hello".into(),
+                new_text: "there".into(),
+                regex: false,
+                lang: None,
+                kind: None,
+            }],
+            write_policy: None,
+            strict: None,
+            format: None,
+            validate: None,
+            verify: None,
+            for_each: None,
+            agent_preset: false,
+            expected_sha256: None,
+        };
+        let report = crate::tx::execute_plan_direct(plan, dir.path(), None).expect("plan runs");
+        assert!(!report.ok, "{report:?}");
+        assert!(!report.applied, "{report:?}");
+        assert_eq!(
+            report.error_kind.as_deref(),
+            Some("invalid_input"),
+            "{report:?}"
+        );
+        let msg = report.error.unwrap_or_default();
+        assert!(msg.contains("no grammar"), "{msg}");
+        assert!(msg.contains("notes.txt"), "{msg}");
+        assert!(!msg.contains("not found"), "{msg}");
+        assert_eq!(fs::read(&path).unwrap(), original);
     }
 
     #[test]

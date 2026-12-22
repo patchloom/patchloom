@@ -22,6 +22,9 @@ pub struct ScopedReplaceResult {
 }
 
 /// Replace text only within the body of a specific symbol.
+///
+/// `Ok(None)` is a missing symbol, and only when a grammar parsed.
+/// No grammar is `invalid_input`.
 pub fn replace_in_symbol(
     source: &str,
     symbol_name: &str,
@@ -43,7 +46,13 @@ pub fn replace_in_symbol(
             }
             .into());
         }
-        Err(crate::ast::ParseFailure::NoGrammar) => return Ok(None),
+        // Not `Ok(None)`: callers map `None` to a missing symbol. A file
+        // with no grammar was never searched.
+        Err(crate::ast::ParseFailure::NoGrammar) => {
+            return Err(anyhow::Error::new(crate::exit::InvalidInputError {
+                msg: no_grammar_message(lang),
+            }));
+        }
     };
     replace_in_symbol_from_symbols(source, &symbols, symbol_name, from, to, regex, lang)
 }
@@ -345,6 +354,8 @@ fn replace_within(
 }
 
 /// Replace text within a symbol in a file.
+///
+/// No grammar is `invalid_input` from [`replace_in_symbol`], not `Ok(None)`.
 pub fn replace_in_symbol_file(
     path: &Path,
     symbol_name: &str,
@@ -354,9 +365,6 @@ pub fn replace_in_symbol_file(
     lang_hint: Option<Language>,
 ) -> anyhow::Result<Option<ScopedReplaceResult>> {
     let lang = lang_hint.unwrap_or_else(|| Language::from_path(path));
-    if !lang.has_grammar() {
-        return Ok(None);
-    }
     // Strict sole-path (#1894): binary / invalid UTF-8 → Binary / InvalidEncoding.
     let source = crate::files::load_text_strict(path, &path.display().to_string())?;
     replace_in_symbol(&source, symbol_name, from, to, regex, lang)
@@ -729,6 +737,28 @@ fn bar() {
         let result =
             replace_in_symbol(source, "nonexistent", "x", "y", false, Language::Rust).unwrap();
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn replace_in_symbol_no_grammar_is_invalid_input() {
+        let err = replace_in_symbol(
+            "hello\n",
+            "note",
+            "hello",
+            "there",
+            false,
+            Language::Unknown,
+        )
+        .expect_err("no grammar");
+        assert!(
+            crate::exit::is_invalid_input(&err),
+            "no grammar must be invalid_input, got {err}"
+        );
+        assert!(err.to_string().contains("no grammar"), "{err}");
+        assert!(
+            is_no_grammar_input(&err, Language::Unknown),
+            "typed message must match the helper: {err}"
+        );
     }
 
     #[test]
