@@ -7873,29 +7873,105 @@ fn ast_replace_in_node_kind_miss_names_the_kind() {
 #[cfg(all(feature = "ast", any(feature = "cli", feature = "files")))]
 #[test]
 fn ast_replace_in_node_kind_no_grammar_is_invalid_input() {
+    // A symbol does not turn "no grammar" into NoMatch.
+    for symbol in [None, Some("note".to_string())] {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("notes.txt");
+        let original = b"hello\n";
+        fs::write(&file, original).unwrap();
+        let err = ast_replace_in_node_kind(
+            &file,
+            "hello",
+            "there",
+            &AstReplaceInNodeKindOptions {
+                symbol: symbol.clone(),
+                kind: "line_comment".into(),
+                regex: false,
+            },
+            ApplyMode::Preview,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(
+            crate::fallback::edit_error_kind(&err),
+            Some(crate::fallback::EditErrorKind::InvalidInput),
+            "{symbol:?} {err}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("no grammar"), "{symbol:?} {msg}");
+        assert!(msg.contains("notes.txt"), "{symbol:?} {msg}");
+        assert!(!msg.contains("not found"), "{symbol:?} {msg}");
+        assert_eq!(fs::read(&file).unwrap(), original);
+    }
+}
+
+#[cfg(all(feature = "ast", any(feature = "cli", feature = "files")))]
+#[test]
+fn ast_replace_in_node_kind_bad_regex_mentioning_no_grammar_stays_regex_error() {
+    // The pattern text includes `no grammar`. That must not become
+    // "no grammar for <path>" after the comment span is found.
+    for symbol in [None, Some("f".to_string())] {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("lib.rs");
+        let original = b"fn f() {\n    // foo\n}\n";
+        fs::write(&file, original).unwrap();
+        let err = ast_replace_in_node_kind(
+            &file,
+            "(no grammar",
+            "bar",
+            &AstReplaceInNodeKindOptions {
+                symbol: symbol.clone(),
+                kind: "line_comment".into(),
+                regex: true,
+            },
+            ApplyMode::Apply,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(
+            crate::fallback::edit_error_kind(&err),
+            Some(crate::fallback::EditErrorKind::InvalidInput),
+            "{symbol:?} {err}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("regex parse error"), "{symbol:?} {msg}");
+        assert!(
+            !msg.contains("no grammar for"),
+            "regex pattern must not be reported as no grammar: {symbol:?} {msg}"
+        );
+        assert_eq!(fs::read(&file).unwrap(), original);
+    }
+}
+
+#[cfg(all(feature = "ast", any(feature = "cli", feature = "files")))]
+#[test]
+fn ast_replace_in_node_kind_missing_symbol_is_no_match() {
     let dir = TempDir::new().unwrap();
-    let file = dir.path().join("notes.txt");
-    let original = b"hello\n";
+    let file = dir.path().join("lib.rs");
+    let original = b"fn f() {\n    // foo\n}\n";
     fs::write(&file, original).unwrap();
     let err = ast_replace_in_node_kind(
         &file,
-        "hello",
-        "there",
+        "foo",
+        "bar",
         &AstReplaceInNodeKindOptions {
-            symbol: None,
+            symbol: Some("missing".into()),
             kind: "line_comment".into(),
             regex: false,
         },
-        ApplyMode::Preview,
+        ApplyMode::Apply,
         None,
     )
     .unwrap_err();
     assert_eq!(
         crate::fallback::edit_error_kind(&err),
-        Some(crate::fallback::EditErrorKind::InvalidInput)
+        Some(crate::fallback::EditErrorKind::NoMatch),
+        "{err}"
     );
     let msg = err.to_string();
-    assert!(msg.contains("no grammar"), "{msg}");
+    assert!(msg.contains("missing"), "{msg}");
+    assert!(msg.contains("not found"), "{msg}");
+    assert!(!msg.contains("no grammar"), "{msg}");
     assert_eq!(fs::read(&file).unwrap(), original);
 }
 
