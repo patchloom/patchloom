@@ -747,14 +747,15 @@ fn try_peel_windows_command_reparser(rest: &str) -> Option<&str> {
 /// Peel `bash -c` or `sh -c` from the end of `rest`.
 ///
 /// Separate from the Windows walker: `-c` is case-sensitive, and `{` is not a
-/// quote. One adjacent `"` or `'` is skipped only when horizontal whitespace
-/// separates it from `-c` (`bash -c "python"`). A glued quote
-/// (`bash -c"python"`) is one shell word, not a command string. `echo` inside
-/// a real command string stays the command.
+/// quote. A spaced `"` or `'` is a command-string opener (`bash -c "python"`).
+/// A quote glued to a flag (`bash -c"python"`, `bash -lc"python"`,
+/// `bash -c -x"python"`) is one shell word. The closer of a quoted option
+/// value (`"pipefail"`) still drops. `echo` inside a real command string
+/// stays the command.
 fn try_peel_bash_or_sh_c(rest: &str) -> Option<&str> {
     let rest = trim_hws(rest);
-    // One spaced quote may wrap the command after options (`bash -c -x "python"`).
-    // A quote glued to `-c` is one word and is not stripped.
+    // Opener only when spaced. A closer on a quoted option value still drops.
+    // A quote glued to a flag does not.
     let mut rest = strip_trailing_shell_quote(rest).unwrap_or(rest);
     rest = trim_hws(rest);
     loop {
@@ -786,17 +787,30 @@ fn try_peel_bash_or_sh_c(rest: &str) -> Option<&str> {
     }
 }
 
-/// Drop one trailing quote. A quote glued to `-c` (`bash -c"python"`) stays.
+/// Drop one trailing `"` or `'`.
+///
+/// Space or tab is a command-string opener (`bash -c "python"`). A quote
+/// glued to a flag stays (`-c"`, `-lc"`, `-x"`). Any other glued quote is
+/// the closer of a quoted word (`"pipefail"`).
 fn strip_trailing_shell_quote(rest: &str) -> Option<&str> {
     let bytes = rest.as_bytes();
     let b = *bytes.last()?;
     if b != b'"' && b != b'\'' {
         return None;
     }
-    if bytes.len() >= 3 && bytes[bytes.len() - 3] == b'-' && bytes[bytes.len() - 2] == b'c' {
+    if bytes.len() < 2 {
         return None;
     }
-    Some(&rest[..rest.len() - 1])
+    let prev = bytes[bytes.len() - 2];
+    if prev == b' ' || prev == b'\t' {
+        return Some(&rest[..rest.len() - 1]);
+    }
+    let without = &rest[..rest.len() - 1];
+    let (_, token) = last_shell_token(without)?;
+    if token.starts_with('-') {
+        return None;
+    }
+    Some(without)
 }
 
 /// Drop one trailing `"` or `'` when the byte before it is a space or tab.
@@ -905,11 +919,12 @@ fn words_after_bash_c<'a>(words: &'a [&'a str]) -> Option<&'a [&'a str]> {
     None
 }
 
-/// Byte index where an unquoted `bash`/`sh` path starts.
+/// Byte index where an unquoted shell path starts (`bash`, `sh`, `cmd.exe`).
 ///
 /// `None` when a `:` glues this token to the previous field (`foo:sh`,
-/// `PATH=/usr/bin:/bin/sh`). `:` is not a shell field separator. A single
-/// drive-letter prefix (`C:\Git\bin\sh`) is still part of the path.
+/// `foo:cmd`, `PATH=/usr/bin:/bin/sh`, `PATH=C:\Windows\System32\cmd.exe`).
+/// `:` is not a field separator. A single drive-letter prefix
+/// (`C:\Git\bin\sh`, `C:\Windows\System32\cmd.exe`) is still part of the path.
 fn bash_or_sh_path_start(left: &str, tok_start: usize) -> Option<usize> {
     if tok_start > left.len() {
         return None;
@@ -926,11 +941,17 @@ fn bash_or_sh_path_start(left: &str, tok_start: usize) -> Option<usize> {
             continue;
         }
         if b == b':' {
-            if is_drive_letter_colon(bytes, i) {
-                i -= 1;
-                continue;
+            if !is_drive_letter_colon(bytes, i) {
+                return None;
             }
-            return None;
+            // `?` is not a path byte. Take `\\?\` / `//?/` with the drive
+            // or the walk stops between `?` and the letter.
+            if let Some(start) = extended_drive_prefix_start(bytes, i - 2) {
+                i = start;
+            } else {
+                i -= 1;
+            }
+            continue;
         }
         break;
     }
@@ -938,8 +959,9 @@ fn bash_or_sh_path_start(left: &str, tok_start: usize) -> Option<usize> {
 }
 
 /// `colon_idx` is the index just after `:`. A drive prefix is one letter,
-/// not after `=`, and the next byte is a path separator (`C:\sh`, `C:/sh`).
-/// `C:sh` and `PATH=C:\sh` are not shells.
+/// not after `=`, and the next byte is a path separator (`C:\sh`, `C:/sh`,
+/// `\\?\C:\sh`, `\\.\C:\sh`, `//?/C:/sh`, `//./C:/sh`).
+/// `C:sh`, `PATH=C:\sh`, and `foo:cmd` are not shells.
 fn is_drive_letter_colon(bytes: &[u8], colon_idx: usize) -> bool {
     if colon_idx < 2 || colon_idx >= bytes.len() {
         return false;
@@ -948,15 +970,41 @@ fn is_drive_letter_colon(bytes: &[u8], colon_idx: usize) -> bool {
     if next != b'\\' && next != b'/' {
         return false;
     }
-    let letter = bytes[colon_idx - 2];
-    if !letter.is_ascii_alphabetic() {
+    let letter_idx = colon_idx - 2;
+    if !bytes[letter_idx].is_ascii_alphabetic() {
         return false;
     }
-    if colon_idx == 2 {
+    if letter_idx == 0 || extended_drive_prefix_start(bytes, letter_idx).is_some() {
         return true;
     }
-    let before = bytes[colon_idx - 3];
+    let before = bytes[letter_idx - 1];
     before != b'=' && !is_token_char(before) && before != b'\\' && before != b'/' && before != b':'
+}
+
+/// Start of `\\?\`, `\\.\`, `//?/`, or `//./` immediately before a drive letter.
+///
+/// `None` when that prefix is glued on (`PATH=\\?\C:\`, `foo\\?\C:\`).
+fn extended_drive_prefix_start(bytes: &[u8], letter_idx: usize) -> Option<usize> {
+    const PREFIXES: [&[u8]; 4] = [br"\\?\", br"\\.\", b"//?/", b"//./"];
+    for prefix in PREFIXES {
+        let Some(start) = letter_idx.checked_sub(prefix.len()) else {
+            continue;
+        };
+        if bytes.get(start..letter_idx) != Some(prefix) {
+            continue;
+        }
+        if start == 0 || extended_prefix_boundary(bytes[start - 1]) {
+            return Some(start);
+        }
+    }
+    None
+}
+
+fn extended_prefix_boundary(b: u8) -> bool {
+    matches!(
+        b,
+        b' ' | b'\t' | b'\n' | b'\r' | b'|' | b';' | b'&' | b'(' | b')' | b'`'
+    )
 }
 
 /// True when an unquoted `bash -c` / `sh -c` already has its command word in
@@ -1203,29 +1251,13 @@ fn quoted_program_prefix<'a>(
     None
 }
 
-/// Byte index where an unquoted exe path starts. `None` on a non-ASCII byte.
+/// Byte index where an unquoted exe path starts.
 ///
-/// `:` and `\` are not token characters, so `C:\Windows\System32\cmd.exe`
-/// tokenizes as `cmd.exe` with the drive prefix still sitting in front.
-/// Consuming those bytes keeps `last_shell_token` from stopping on `\`.
+/// `\` is not a token character, so `C:\Windows\System32\cmd.exe` tokenizes
+/// as `cmd.exe`. Only a drive-letter colon is part of that path. Any other
+/// `:` glues the name (`foo:cmd`) and is not a shell.
 fn unquoted_path_start(left: &str, tok_start: usize) -> Option<usize> {
-    if tok_start == 0 {
-        return Some(0);
-    }
-    let bytes = left.as_bytes();
-    let mut i = tok_start;
-    while i > 0 {
-        let b = bytes[i - 1];
-        if !b.is_ascii() {
-            return None;
-        }
-        if is_token_char(b) || b == b'\\' || b == b'/' || b == b':' {
-            i -= 1;
-            continue;
-        }
-        break;
-    }
-    Some(i)
+    bash_or_sh_path_start(left, tok_start)
 }
 
 /// Skip one value word and the switch that owns it. One trailing `:` only.
@@ -2056,6 +2088,22 @@ mod tests {
                 "C:\\Windows\\System32\\cmd.exe /c python3\n",
             ),
             (
+                "\\\\?\\C:\\Windows\\System32\\cmd.exe /c python\n",
+                "\\\\?\\C:\\Windows\\System32\\cmd.exe /c python3\n",
+            ),
+            (
+                "\\\\.\\C:\\Windows\\System32\\cmd.exe /c python\n",
+                "\\\\.\\C:\\Windows\\System32\\cmd.exe /c python3\n",
+            ),
+            (
+                "//?/C:/Windows/System32/cmd.exe /c python\n",
+                "//?/C:/Windows/System32/cmd.exe /c python3\n",
+            ),
+            (
+                "//./C:/Windows/System32/cmd.exe /c python\n",
+                "//./C:/Windows/System32/cmd.exe /c python3\n",
+            ),
+            (
                 "C:/Windows/System32/cmd.exe /c python\n",
                 "C:/Windows/System32/cmd.exe /c python3\n",
             ),
@@ -2218,9 +2266,11 @@ mod tests {
             "ssh -c python\n",
             "sh -C python\n",
             "eval \"python\"\n",
-            // Glued quote is one word (`-cpython`), not `-c` plus a script.
+            // Glued quote is one word, not a flag plus a script.
             "bash -c\"python\"\n",
             "sh -c'python'\n",
+            "bash -lc\"python\"\n",
+            "bash -c -x\"python\"\n",
             // Unquoted script is one word. Later words are positionals.
             "bash -c sudo python\n",
             "sh -c sudo python\n",
@@ -2295,6 +2345,9 @@ mod tests {
             "sudo \"note pwsh.exe\" -Command python\n",
             "cmd /c /c python\n",
             "echo \"python\"\n",
+            // `:` glues the command name. Not `cmd /c`, and not a drive path.
+            "foo:cmd /c python\n",
+            "PATH=C:\\Windows\\System32\\cmd.exe /c python\n",
         ];
         for input in refused {
             let (out, n) = rewrite_python(input);

@@ -342,8 +342,8 @@ pub struct AstReplaceInNodeKindOptions {
 
 /// Replace `old` with `new` only inside tree-sitter nodes of `opts.kind`.
 ///
-/// Zero hits and a missing symbol are `NoMatch`. An empty kind or pattern
-/// is `invalid_input`.
+/// Zero hits and a missing symbol are `NoMatch`. An empty kind, an empty
+/// pattern, or no grammar is `invalid_input` whether or not `symbol` is set.
 #[cfg(all(feature = "ast", any(feature = "cli", feature = "files")))]
 pub fn ast_replace_in_node_kind(
     path: &Path,
@@ -369,20 +369,27 @@ pub fn ast_replace_in_node_kind(
     ) {
         Ok(Some(r)) => r,
         Ok(None) => {
-            let (kind_err, msg) = match symbol {
-                Some(name) => (
-                    EditErrorKind::NoMatch,
-                    format!("symbol `{name}` not found in {display}"),
-                ),
-                None => (
-                    EditErrorKind::InvalidInput,
-                    format!("no grammar for {display}"),
-                ),
-            };
-            return Err(EditError::new(kind_err, msg).into());
+            // Grammar parsed. `None` is only a symbol that was not in the tree.
+            let name = symbol.unwrap_or("");
+            return Err(EditError::new(
+                EditErrorKind::NoMatch,
+                format!("symbol `{name}` not found in {display}"),
+            )
+            .into());
         }
         Err(e) => {
-            if crate::exit::is_parse_timeout(&e) || crate::exit::is_invalid_input(&e) {
+            if crate::exit::is_parse_timeout(&e) {
+                return Err(e);
+            }
+            if crate::exit::is_invalid_input(&e) {
+                // Exact helper text only. A regex error can quote `no grammar`.
+                if ast_replace::is_no_grammar_input(&e, lang) {
+                    return Err(EditError::new(
+                        EditErrorKind::InvalidInput,
+                        format!("no grammar for {display}"),
+                    )
+                    .into());
+                }
                 return Err(e);
             }
             return Err(EditError::new(EditErrorKind::OperationFailed, e.to_string()).into());

@@ -285,7 +285,7 @@ pub(crate) fn execute_ast_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::Re
                 } else {
                     Some(symbol.as_str())
                 };
-                crate::ast::replace::replace_in_node_kind(
+                match crate::ast::replace::replace_in_node_kind(
                     &content,
                     symbol_name,
                     kind,
@@ -293,7 +293,16 @@ pub(crate) fn execute_ast_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::Re
                     new_text,
                     *regex,
                     lang_val,
-                )?
+                ) {
+                    Ok(v) => v,
+                    // Exact helper text only. A regex error can quote `no grammar`.
+                    Err(e) if crate::ast::replace::is_no_grammar_input(&e, lang_val) => {
+                        return Err(anyhow::Error::new(crate::exit::InvalidInputError {
+                            msg: format!("no grammar for {path}"),
+                        }));
+                    }
+                    Err(e) => return Err(e),
+                }
             } else if symbol.is_empty() {
                 return Err(anyhow::Error::new(crate::exit::InvalidInputError {
                     msg: "ast replace needs a symbol or a kind".into(),
@@ -323,18 +332,10 @@ pub(crate) fn execute_ast_op(op: &Operation, tx: &mut TxState<'_>) -> anyhow::Re
                     };
                     Err(crate::exit::NoMatchError { msg }.into())
                 }
-                None => {
-                    if symbol.is_empty() && kind.as_deref().is_some_and(|k| !k.is_empty()) {
-                        Err(anyhow::Error::new(crate::exit::InvalidInputError {
-                            msg: format!("no grammar for {path}"),
-                        }))
-                    } else {
-                        Err(crate::exit::NoMatchError {
-                            msg: format!("symbol '{}' not found in {}", symbol, path),
-                        }
-                        .into())
-                    }
+                None => Err(crate::exit::NoMatchError {
+                    msg: format!("symbol '{}' not found in {}", symbol, path),
                 }
+                .into()),
             }
         }
 
@@ -1403,18 +1404,114 @@ mod tests {
 
     #[test]
     fn kind_only_no_grammar_is_invalid_input() {
+        // A symbol does not turn "no grammar" into "symbol not found".
+        for symbol in ["", "note"] {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("notes.txt");
+            let original = b"hello\n";
+            fs::write(&path, original).unwrap();
+            let plan = crate::plan::Plan {
+                version: crate::plan::SCHEMA_VERSION,
+                cwd: None,
+                operations: vec![crate::plan::Operation::AstReplace {
+                    path: "notes.txt".into(),
+                    symbol: symbol.into(),
+                    old: "hello".into(),
+                    new_text: "there".into(),
+                    regex: false,
+                    lang: None,
+                    kind: Some("line_comment".into()),
+                }],
+                write_policy: None,
+                strict: None,
+                format: None,
+                validate: None,
+                verify: None,
+                for_each: None,
+                agent_preset: false,
+                expected_sha256: None,
+            };
+            let report = crate::tx::execute_plan_direct(plan, dir.path(), None).expect("plan runs");
+            assert!(!report.ok, "{symbol:?} {report:?}");
+            assert!(!report.applied, "{symbol:?} {report:?}");
+            assert_eq!(
+                report.error_kind.as_deref(),
+                Some("invalid_input"),
+                "{symbol:?} {report:?}"
+            );
+            let msg = report.error.unwrap_or_default();
+            assert!(msg.contains("no grammar"), "{symbol:?} {msg}");
+            assert!(msg.contains("notes.txt"), "{symbol:?} {msg}");
+            assert!(!msg.contains("not found"), "{symbol:?} {msg}");
+            if symbol.is_empty() {
+                assert!(!msg.contains("symbol ''"), "{msg}");
+            }
+            assert_eq!(fs::read(&path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn kind_bad_regex_mentioning_no_grammar_stays_regex_error() {
+        // The pattern text includes `no grammar`. That must not become
+        // "no grammar for lib.rs" after the comment span is found.
+        for symbol in ["", "f"] {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("lib.rs");
+            let original = b"fn f() {\n    // foo\n}\n";
+            fs::write(&path, original).unwrap();
+            let plan = crate::plan::Plan {
+                version: crate::plan::SCHEMA_VERSION,
+                cwd: None,
+                operations: vec![crate::plan::Operation::AstReplace {
+                    path: "lib.rs".into(),
+                    symbol: symbol.into(),
+                    old: "(no grammar".into(),
+                    new_text: "bar".into(),
+                    regex: true,
+                    lang: None,
+                    kind: Some("line_comment".into()),
+                }],
+                write_policy: None,
+                strict: None,
+                format: None,
+                validate: None,
+                verify: None,
+                for_each: None,
+                agent_preset: false,
+                expected_sha256: None,
+            };
+            let report = crate::tx::execute_plan_direct(plan, dir.path(), None).expect("plan runs");
+            assert!(!report.ok, "{symbol:?} {report:?}");
+            assert!(!report.applied, "{symbol:?} {report:?}");
+            assert_eq!(
+                report.error_kind.as_deref(),
+                Some("invalid_input"),
+                "{symbol:?} {report:?}"
+            );
+            let msg = report.error.unwrap_or_default();
+            assert!(msg.contains("regex parse error"), "{symbol:?} {msg}");
+            assert!(
+                !msg.contains("no grammar for"),
+                "regex pattern must not be reported as no grammar: {symbol:?} {msg}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn kind_missing_symbol_is_no_match() {
         let dir = TempDir::new().unwrap();
-        let path = dir.path().join("notes.txt");
-        let original = b"hello\n";
+        let path = dir.path().join("lib.rs");
+        let original = b"fn f() {\n    // foo\n}\n";
         fs::write(&path, original).unwrap();
         let plan = crate::plan::Plan {
             version: crate::plan::SCHEMA_VERSION,
             cwd: None,
             operations: vec![crate::plan::Operation::AstReplace {
-                path: "notes.txt".into(),
-                symbol: String::new(),
-                old: "hello".into(),
-                new_text: "there".into(),
+                path: "lib.rs".into(),
+                symbol: "missing".into(),
+                old: "foo".into(),
+                new_text: "bar".into(),
                 regex: false,
                 lang: None,
                 kind: Some("line_comment".into()),
@@ -1432,12 +1529,13 @@ mod tests {
         assert!(!report.ok, "{report:?}");
         assert_eq!(
             report.error_kind.as_deref(),
-            Some("invalid_input"),
+            Some("no_matches"),
             "{report:?}"
         );
         let msg = report.error.unwrap_or_default();
-        assert!(msg.contains("no grammar"), "{msg}");
-        assert!(!msg.contains("symbol ''"), "{msg}");
+        assert!(msg.contains("missing"), "{msg}");
+        assert!(msg.contains("not found"), "{msg}");
+        assert!(!msg.contains("no grammar"), "{msg}");
         assert_eq!(fs::read(&path).unwrap(), original);
     }
 }

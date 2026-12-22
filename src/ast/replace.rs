@@ -149,6 +149,9 @@ pub(crate) fn replace_in_symbol_from_symbols(
 /// `symbol_name` limits the walk to that symbol. `None` covers the file.
 /// Other node kinds are not changed. An ancestor of the same kind wins,
 /// so a nested node is not replaced twice.
+///
+/// `Ok(None)` is a missing symbol, and only when a grammar parsed.
+/// No grammar is `invalid_input`, whether or not a symbol was requested.
 pub fn replace_in_node_kind(
     source: &str,
     symbol_name: Option<&str>,
@@ -176,7 +179,13 @@ pub fn replace_in_node_kind(
             }
             .into());
         }
-        Err(crate::ast::ParseFailure::NoGrammar) => return Ok(None),
+        // Not `Ok(None)`: callers map `None` to a missing symbol. A file
+        // with no grammar was never searched.
+        Err(crate::ast::ParseFailure::NoGrammar) => {
+            return Err(anyhow::Error::new(crate::exit::InvalidInputError {
+                msg: no_grammar_message(lang),
+            }));
+        }
     };
     let window = if let Some(name) = symbol_name.filter(|n| !n.is_empty()) {
         let symbols = super::symbols::extract_symbols_from_tree(&tree, source, lang);
@@ -222,6 +231,21 @@ pub fn replace_in_node_kind(
         start_line,
         end_line,
     }))
+}
+
+fn no_grammar_message(lang: Language) -> String {
+    format!("no grammar for {lang}")
+}
+
+/// True only for [`no_grammar_message`]. A regex parse error can quote a
+/// pattern that contains `no grammar` and must not match.
+pub(crate) fn is_no_grammar_input(err: &anyhow::Error, lang: Language) -> bool {
+    let expected = no_grammar_message(lang);
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<crate::exit::InvalidInputError>()
+            .is_some_and(|typed| typed.msg == expected)
+    })
 }
 
 fn inclusive_line_bytes(source: &str, start_line: usize, end_line: usize) -> (usize, usize) {
@@ -560,6 +584,43 @@ mod tests {
         .expect("parsed");
         assert_eq!(out.replacements, 0);
         assert_eq!(out.content, source);
+    }
+
+    #[test]
+    fn replace_kind_no_grammar_is_invalid_input() {
+        for symbol in [None, Some("note")] {
+            let err = replace_in_node_kind(
+                "hello\n",
+                symbol,
+                "line_comment",
+                "hello",
+                "there",
+                false,
+                Language::Unknown,
+            )
+            .expect_err("no grammar");
+            assert!(
+                crate::exit::is_invalid_input(&err),
+                "{symbol:?} must be invalid_input, got {err}"
+            );
+            assert!(err.to_string().contains("no grammar"), "{err}");
+        }
+    }
+
+    #[test]
+    fn replace_kind_missing_symbol_is_none() {
+        let source = "fn f() {\n    // foo\n}\n";
+        let out = replace_in_node_kind(
+            source,
+            Some("missing"),
+            "line_comment",
+            "foo",
+            "bar",
+            false,
+            Language::Rust,
+        )
+        .unwrap();
+        assert!(out.is_none(), "missing symbol on a real grammar");
     }
 
     #[test]
