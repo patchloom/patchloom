@@ -12,11 +12,12 @@
 //! Windows re-parsers are a separate pair, not entries in that prefix list:
 //! `cmd` / `cmd.exe` with `/c` or `/k`, and `powershell` / `pwsh` (optional `.exe`)
 //! with `-Command`, `-c`, `/Command`, or `/c`. One adjacent command-string quote
-//! is skipped for that pair. `bash -c` and `sh -c` peel one command string when
-//! `-c` is its own word. An unquoted script is one word (`bash -c python`
-//! rewrites `python`; `bash -c sudo python` does not). A `"` or `'` is skipped
-//! only when horizontal whitespace separates it from `-c`. `echo` inside that
-//! string stays the command.
+//! is skipped for that pair. `bash -c` and `sh -c` peel one command string.
+//! Flags may sit between the shell name and `-c` (`--noprofile`, `--norc`,
+//! `-l`). `-lc` is that same `-c`. An unquoted script is one word
+//! (`bash -c python` rewrites `python`; `bash -c sudo python` does not). A
+//! `"` or `'` is skipped only when horizontal whitespace separates it from
+//! `-c`. `echo` inside that string stays the command.
 //! It is **not** command position when it is an argument (`uv pip`, `cmd /c echo python`)
 //! or inside a longer word (`pipenv`).
 //!
@@ -31,8 +32,9 @@
 //! - `cmd /c echo python` does not rewrite `python`. The invocable token is `echo`.
 //! - Quotes are not peeled for `eval` (`eval "pip"` stays a non-match). The quote
 //!   skip applies only after a Windows command flag or `bash -c` / `sh -c`.
-//! - A flag between the shell name and `-c` is not peeled (`bash -l -c`,
-//!   `bash -lc`). `-c` has to be the token immediately after `bash` or `sh`.
+//! - `--noprofile`, `--norc`, and `-l` before `-c` are peeled. `-lc` is
+//!   that same `-c`. A long option that takes the next word (`--rcfile FILE`)
+//!   still stops the walk.
 
 /// Transparent prefixes that may appear before a command without making the
 /// next token an argument.
@@ -816,19 +818,91 @@ fn strip_spaced_shell_quote(rest: &str) -> Option<&str> {
 
 fn bash_or_sh_before_c(rest: &str) -> Option<&str> {
     let (flag_start, flag) = last_shell_token(rest)?;
-    if flag != "-c" {
+    if !is_bash_c_flag(flag) {
         return None;
     }
-    let left = trim_hws(&rest[..flag_start]);
-    let (tok_start, token) = last_shell_token(left)?;
-    if !is_bash_or_sh(token) {
+    let mut left = trim_hws(&rest[..flag_start]);
+    loop {
+        if left.is_empty() {
+            return None;
+        }
+        let (tok_start, token) = last_shell_token(left)?;
+        if is_bash_or_sh(token) {
+            let path_start = bash_or_sh_path_start(left, tok_start)?;
+            if path_start >= rest.len() {
+                return None;
+            }
+            return Some(&rest[..path_start]);
+        }
+        if is_flag_before_bash_c(token) {
+            left = trim_hws(&left[..tok_start]);
+            continue;
+        }
         return None;
     }
-    let path_start = bash_or_sh_path_start(left, tok_start)?;
-    if path_start >= rest.len() {
+}
+
+/// `-c` as its own word, or a short cluster that includes `c` (`-lc`).
+fn is_bash_c_flag(token: &str) -> bool {
+    token == "-c" || is_bash_c_cluster(token)
+}
+
+/// `-lc` is `-l` and `-c` in one word. `o` and `O` take the next word,
+/// so a cluster that contains them is not this flag.
+fn is_bash_c_cluster(token: &str) -> bool {
+    let Some(body) = token.strip_prefix('-') else {
+        return false;
+    };
+    if body.len() < 2 || body.starts_with('-') || !body.contains('c') {
+        return false;
+    }
+    if bash_short_takes_value(token) {
+        return false;
+    }
+    is_bash_short_option(token)
+}
+
+/// Flag between the shell name and `-c`. Long options here do not take
+/// the next word. `--rcfile FILE` stops the walk.
+fn is_flag_before_bash_c(token: &str) -> bool {
+    if is_bash_long_flag_without_value(token) {
+        return true;
+    }
+    is_bash_short_option(token) && !bash_short_takes_value(token) && !is_bash_c_flag(token)
+}
+
+fn is_bash_long_flag_without_value(token: &str) -> bool {
+    matches!(
+        token,
+        "--noprofile"
+            | "--norc"
+            | "--login"
+            | "--posix"
+            | "--restricted"
+            | "--verbose"
+            | "--noediting"
+            | "--debugger"
+            | "--help"
+            | "--version"
+            | "--dump-po-strings"
+            | "--dump-strings"
+    )
+}
+
+/// Words that follow the command `-c`, after flags between the shell and it.
+fn words_after_bash_c<'a>(words: &'a [&'a str]) -> Option<&'a [&'a str]> {
+    let mut i = 0;
+    while i < words.len() {
+        if is_bash_c_flag(words[i]) {
+            return Some(&words[i + 1..]);
+        }
+        if is_flag_before_bash_c(words[i]) {
+            i += 1;
+            continue;
+        }
         return None;
     }
-    Some(&rest[..path_start])
+    None
 }
 
 /// Byte index where an unquoted `bash`/`sh` path starts.
@@ -898,8 +972,8 @@ fn unquoted_bash_c_hides_candidate(rest: &str) -> bool {
     let mut i = 0;
     while i + 1 < words.len() {
         if bash_word(words[i]).is_some()
-            && words[i + 1] == "-c"
-            && unquoted_gap_hides(&words[i + 2..])
+            && let Some(after) = words_after_bash_c(&words[i + 1..])
+            && unquoted_gap_hides(after)
         {
             return true;
         }
@@ -2103,6 +2177,22 @@ mod tests {
             ),
             ("bash -c -xc python\n", "bash -c -xc python3\n"),
             ("C:/Git/bin/sh -c python\n", "C:/Git/bin/sh -c python3\n"),
+            (
+                "bash --noprofile --norc -c python script.py\n",
+                "bash --noprofile --norc -c python3 script.py\n",
+            ),
+            (
+                "bash --noprofile --norc -c 'python script.py'\n",
+                "bash --noprofile --norc -c 'python3 script.py'\n",
+            ),
+            (
+                "bash -l -c python script.py\n",
+                "bash -l -c python3 script.py\n",
+            ),
+            (
+                "bash -lc 'python script.py'\n",
+                "bash -lc 'python3 script.py'\n",
+            ),
         ];
         for (input, expected) in cases {
             let (out, n) = rewrite_python(input);
@@ -2144,13 +2234,13 @@ mod tests {
             "foo:sh -c python\n",
             "PATH=/usr/bin:/bin/sh -c python\n",
             // `{` is not a quote. Basename is case-sensitive. A quoted
-            // program name is not `bash`. `-c` must be its own immediate token.
+            // program name is not `bash`.
             "bash -c {python}\n",
             "BASH -c python\n",
             "bash.EXE -c python\n",
             "\"bash\" -c python\n",
-            "bash -l -c python script.py\n",
-            "bash -lc 'python script.py'\n",
+            "bash --noprofile --norc -c 'echo python'\n",
+            "bash --noprofile --norc -c sudo python\n",
             // `-o` takes the next word. `--` ends options, so `-x` is the script.
             "bash -c -o python\n",
             "bash -c -- -x python\n",
