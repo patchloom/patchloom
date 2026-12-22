@@ -8402,6 +8402,36 @@ fn ast_replace_in_symbol_missing_symbol_vs_pattern() {
 
 #[cfg(all(feature = "ast", any(feature = "cli", feature = "files")))]
 #[test]
+fn ast_replace_in_symbol_no_grammar_is_invalid_input() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("notes.txt");
+    let original = b"hello\n";
+    fs::write(&file, original).unwrap();
+    let err = ast_replace_in_symbol(
+        &file,
+        "note",
+        "hello",
+        "there",
+        &AstReplaceInSymbolOptions::default(),
+        ApplyMode::Apply,
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(
+        crate::fallback::edit_error_kind(&err),
+        Some(crate::fallback::EditErrorKind::InvalidInput),
+        "{err}"
+    );
+    let msg = err.to_string();
+    let display = file.to_string_lossy();
+    assert!(msg.contains("no grammar"), "{msg}");
+    assert!(msg.contains(display.as_ref()), "{msg}");
+    assert!(!msg.contains("not found"), "{msg}");
+    assert_eq!(fs::read(&file).unwrap(), original);
+}
+
+#[cfg(all(feature = "ast", any(feature = "cli", feature = "files")))]
+#[test]
 fn ast_replace_symbol_api() {
     let dir = TempDir::new().unwrap();
     let file = dir.path().join("lib.rs");
