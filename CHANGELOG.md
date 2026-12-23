@@ -11,6 +11,15 @@ present (applied to the GitHub Release body by the host job). Versioned
 sections below are managed by release-please.
 
 
+## [0.40.2](https://github.com/patchloom/patchloom/compare/patchloom-v0.40.1...patchloom-v0.40.2) (2026-12-23)
+
+
+### Bug Fixes
+
+* peel flags before bash -c ([#2862](https://github.com/patchloom/patchloom/issues/2862)) ([2ead315](https://github.com/patchloom/patchloom/commit/2ead315a426549b3f94824115c17252a622d5c41)), refs [#2861](https://github.com/patchloom/patchloom/issues/2861)
+* peel glued bash quotes and name missing grammars ([#2864](https://github.com/patchloom/patchloom/issues/2864)) ([e756308](https://github.com/patchloom/patchloom/commit/e75630826adac78996b661ab3a0a64ca94e87733))
+* report no grammar for symbol replace ([#2865](https://github.com/patchloom/patchloom/issues/2865)) ([ec9114b](https://github.com/patchloom/patchloom/commit/ec9114b912b106fe7d63a17645dfd990abeef379))
+
 ## [0.40.1](https://github.com/patchloom/patchloom/compare/patchloom-v0.40.0...patchloom-v0.40.1) (2026-12-21)
 
 
