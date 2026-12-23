@@ -90,7 +90,7 @@ If `CI` stays queued on maintainer PRs or pushes to `main`, check the self-hoste
 
 1. Check runner status in GitHub:
    ```bash
-   gh api repos/patchloom/patchloom/actions/runners \
+   gh api orgs/patchloom/actions/runners \
      --jq '.runners[] | {name,status,busy,labels:[.labels[].name]}'
    ```
 2. Inspect the queued run and its jobs:
