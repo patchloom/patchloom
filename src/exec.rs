@@ -8,7 +8,8 @@
 //!
 //! The [`kill_process_tree`] function is the key correctness primitive: bare
 //! `child.kill()` only terminates the shell process, leaving grandchildren
-//! (pipelines, `&&` chains) alive as orphans.
+//! (pipelines, `&&` chains) alive as orphans. The tree signal for a raw pid
+//! is [`kill_process_tree_pid`], which does not wait.
 
 use std::path::Path;
 use std::sync::mpsc;
@@ -146,21 +147,52 @@ pub fn run_with_timeout(cmd: &str, timeout_secs: u64, cwd: &Path) -> anyhow::Res
     }
 }
 
-/// Kill a child process and all its descendants.
+/// Kill a child process and all its descendants, then wait.
+///
+/// The tree signal lives in [`kill_process_tree_pid`]. This function calls
+/// that and then `wait`s. A host with a tokio child calls
+/// [`kill_process_tree_pid`] and then waits on its own handle.
 ///
 /// On Unix, the child is spawned in its own process group (via
-/// `process_group(0)`), so we send SIGKILL to the entire group with
-/// `libc::killpg`. This ensures compound commands (pipelines, `&&`
-/// chains) have all descendants killed, not just the immediate `sh`
-/// process.
+/// `process_group(0)`), so the pid function sends SIGKILL to the entire
+/// group with `libc::killpg`. Compound commands (pipelines, `&&` chains)
+/// die with the shell, not only the immediate `sh` process.
 ///
 /// On Windows, `child.kill()` calls `TerminateProcess` which only kills
 /// the immediate `cmd.exe` process, leaving grandchildren running as
-/// orphans. We use `taskkill /F /T /PID` to kill the entire process tree.
+/// orphans. The pid function uses `taskkill /F /T /PID`.
 pub fn kill_process_tree(child: &mut std::process::Child) {
+    kill_process_tree_pid(child.id());
+    let _ = child.wait();
+}
+
+/// Signal the process tree for `pid` and return. Does not wait.
+///
+/// Pid 0 returns immediately on every platform. `killpg(0, SIGKILL)`
+/// would signal this process's own group. `taskkill /PID 0` is not run.
+///
+/// On Unix, the pid is signaled with `killpg` only when it fits in a
+/// positive `pid_t` (`1..=i32::MAX`). A larger value returns without
+/// calling `killpg`. `killpg(-1, SIGKILL)` would signal every process
+/// the caller may signal, so this function does not cast with `as i32`.
+/// The pid must be a process-group leader. `shell_command` sets that
+/// with `process_group(0)`.
+///
+/// On Windows, any non-zero pid is passed to `taskkill /F /T /PID`.
+/// A missing process is a non-zero status and is ignored, same as
+/// today's already-exited child.
+///
+/// A host that owns a `tokio::process::Child` calls this with the
+/// `u32` from `child.id()`, then waits or `kill()`s on that handle.
+/// This crate does not depend on tokio and does not take that type.
+pub fn kill_process_tree_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
     #[cfg(windows)]
     {
-        let pid = child.id();
+        #[cfg(test)]
+        note_tree_kill_attempt();
         let _ = std::process::Command::new("taskkill")
             .args(["/F", "/T", "/PID", &pid.to_string()])
             .stdout(std::process::Stdio::null())
@@ -169,23 +201,33 @@ pub fn kill_process_tree(child: &mut std::process::Child) {
     }
     #[cfg(not(windows))]
     {
-        // The child was spawned in its own process group, so its PID
-        // equals its PGID. Kill the entire group.
-        let pid = child.id() as i32;
-        // `Child::id()` stays the spawned pid after `try_wait` reaps the
-        // child. Skip a zero id only: `killpg(0, SIGKILL)` would signal
-        // our own process group.
-        if pid > 0 {
-            // SAFETY: killpg is a POSIX function that sends a signal to a
-            // process group. We pass the child's PID (which is also its
-            // PGID due to process_group(0)) and SIGKILL (9).
-            #[expect(unsafe_code)]
-            unsafe {
-                libc::killpg(pid, libc::SIGKILL);
-            }
+        // `as i32` would turn `u32::MAX` into `-1`.
+        let Ok(raw) = i32::try_from(pid) else {
+            return;
+        };
+        if raw <= 0 {
+            return;
+        }
+        #[cfg(test)]
+        note_tree_kill_attempt();
+        // SAFETY: killpg sends a signal to a process group. The pid is a
+        // positive pgid (`shell_command` uses `process_group(0)`). SIGKILL
+        // is 9.
+        #[expect(unsafe_code)]
+        unsafe {
+            libc::killpg(raw, libc::SIGKILL);
         }
     }
-    let _ = child.wait();
+}
+
+#[cfg(test)]
+thread_local! {
+    static TREE_KILL_ATTEMPTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_tree_kill_attempt() {
+    TREE_KILL_ATTEMPTS.with(|cell| cell.set(cell.get().saturating_add(1)));
 }
 
 #[cfg(test)]
@@ -301,5 +343,171 @@ mod tests {
             "expected truncation marker, got: {}",
             &result.stderr_head[..result.stderr_head.len().min(100)]
         );
+    }
+
+    fn tree_kill_attempts() -> u32 {
+        super::TREE_KILL_ATTEMPTS.with(std::cell::Cell::get)
+    }
+
+    fn reset_tree_kill_attempts() {
+        super::TREE_KILL_ATTEMPTS.with(|cell| cell.set(0));
+    }
+
+    #[test]
+    fn kill_process_tree_pid_refuses_zero() {
+        let before = std::process::id();
+        reset_tree_kill_attempts();
+        kill_process_tree_pid(0);
+        assert_eq!(tree_kill_attempts(), 0);
+        assert_eq!(std::process::id(), before);
+        #[cfg(not(windows))]
+        {
+            kill_process_tree_pid(u32::MAX);
+            assert_eq!(tree_kill_attempts(), 0);
+            assert_eq!(std::process::id(), before);
+        }
+    }
+
+    #[test]
+    fn kill_process_tree_pid_stops_a_grandchild() {
+        let dir = tempfile::TempDir::new().unwrap();
+        #[cfg(windows)]
+        {
+            let mut child = ReapOnDrop(
+                shell_command("ping -n 40 127.0.0.1 >NUL", dir.path())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            );
+            let parent = child.0.id();
+            let sleeper = wait_for_windows_ping(parent, hang_deadline());
+            kill_process_tree_pid(parent);
+            let gone = wait_until(hang_deadline(), || !windows_pid_listed(sleeper));
+            let _ = child.0.try_wait();
+            assert!(gone, "deadline fired: parent={parent} sleeper={sleeper}");
+        }
+        #[cfg(not(windows))]
+        {
+            let mut child = ReapOnDrop(
+                shell_command("sleep 120 & echo $!; wait", dir.path())
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            );
+            let parent = child.0.id();
+            let stdout = child.0.stdout.take().unwrap();
+            let sleeper_line = read_sleeper_line(stdout, hang_deadline());
+            let sleeper: u32 = sleeper_line.trim().parse().unwrap_or(0);
+            assert!(
+                sleeper > 0,
+                "deadline fired: parent={parent} sleeper_line={sleeper_line:?}"
+            );
+            kill_process_tree_pid(parent);
+            let gone = wait_until(hang_deadline(), || !unix_pid_alive(sleeper));
+            let _ = child.0.try_wait();
+            assert!(gone, "deadline fired: parent={parent} sleeper={sleeper}");
+        }
+    }
+
+    /// Reap the shell if the grandchild assertion panics mid-poll.
+    struct ReapOnDrop(std::process::Child);
+
+    impl Drop for ReapOnDrop {
+        fn drop(&mut self) {
+            kill_process_tree(&mut self.0);
+        }
+    }
+
+    fn hang_deadline() -> std::time::Instant {
+        std::time::Instant::now() + std::time::Duration::from_secs(5)
+    }
+
+    fn wait_until(deadline: std::time::Instant, mut pred: impl FnMut() -> bool) -> bool {
+        while std::time::Instant::now() < deadline {
+            if pred() {
+                return true;
+            }
+            std::thread::sleep(super::POLL_INTERVAL);
+        }
+        pred()
+    }
+
+    #[cfg(windows)]
+    fn wait_for_windows_ping(parent: u32, deadline: std::time::Instant) -> u32 {
+        while std::time::Instant::now() < deadline {
+            if let Some(pid) = windows_ping_child(parent) {
+                return pid;
+            }
+            std::thread::sleep(super::POLL_INTERVAL);
+        }
+        panic!("deadline fired: parent={parent} sleeper=none");
+    }
+
+    #[cfg(windows)]
+    fn windows_ping_child(parent: u32) -> Option<u32> {
+        let script = format!(
+            "$p = Get-CimInstance Win32_Process -Filter \"Name = 'ping.exe' AND ParentProcessId = {parent}\"; if ($null -ne $p) {{ $p | Select-Object -ExpandProperty ProcessId }}"
+        );
+        let out = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-Command", &script])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.split_whitespace().next()?.parse().ok()
+    }
+
+    #[cfg(windows)]
+    fn windows_pid_listed(pid: u32) -> bool {
+        let out = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .output();
+        match out {
+            Ok(out) => String::from_utf8_lossy(&out.stdout).contains(&pid.to_string()),
+            Err(_) => true,
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn read_sleeper_line(
+        mut stdout: std::process::ChildStdout,
+        deadline: std::time::Instant,
+    ) -> String {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut line = Vec::new();
+            let mut byte = [0u8; 1];
+            loop {
+                match stdout.read(&mut byte) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if byte[0] == b'\n' || byte[0] == b'\r' {
+                            break;
+                        }
+                        line.push(byte[0]);
+                    }
+                }
+            }
+            let _ = tx.send(String::from_utf8_lossy(&line).into_owned());
+        });
+        while std::time::Instant::now() < deadline {
+            match rx.recv_timeout(super::POLL_INTERVAL) {
+                Ok(line) => return line,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        String::new()
+    }
+
+    #[cfg(not(windows))]
+    fn unix_pid_alive(pid: u32) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .is_ok_and(|status| status.success())
     }
 }
