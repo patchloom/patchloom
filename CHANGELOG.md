@@ -11,6 +11,13 @@ present (applied to the GitHub Release body by the host job). Versioned
 sections below are managed by release-please.
 
 
+## [0.41.0](https://github.com/patchloom/patchloom/compare/patchloom-v0.40.2...patchloom-v0.41.0) (2026-12-23)
+
+
+### Features
+
+* peel command-string shells and kill a process tree by pid ([#2870](https://github.com/patchloom/patchloom/issues/2870)) ([9a2f178](https://github.com/patchloom/patchloom/commit/9a2f178af90896b6658ee1fdccfcd382bf686a78))
+
 ## [0.40.2](https://github.com/patchloom/patchloom/compare/patchloom-v0.40.1...patchloom-v0.40.2) (2026-12-23)
 
 
