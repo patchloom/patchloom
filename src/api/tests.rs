@@ -7426,6 +7426,35 @@ fn replace_in_content_command_position_pip() {
 }
 
 #[test]
+fn replace_in_content_command_position_zsh_and_fish() {
+    let r = replace_in_content(
+        "zsh -o NO_NOMATCH -c python script.py\n",
+        "python",
+        "python3",
+        &ReplaceOptions {
+            command_position: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(r.match_count, 1);
+    assert_eq!(r.new_content, "zsh -o NO_NOMATCH -c python3 script.py\n");
+
+    let same = replace_in_content(
+        "fish -c \"echo python\"\n",
+        "python",
+        "python3",
+        &ReplaceOptions {
+            command_position: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(same.match_count, 0);
+    assert_eq!(same.new_content, "fish -c \"echo python\"\n");
+}
+
+#[test]
 fn replace_in_content_command_position_cmd_reparser() {
     let r = replace_in_content(
         "cmd /c python script.py\n",

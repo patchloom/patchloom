@@ -4,12 +4,12 @@ use super::*;
 fn test_ci_workflow_routes_macos_fork_prs_to_github_hosted_runners() {
     let ci = fs::read_to_string(ci_workflow_path()).unwrap();
 
-    // Both macOS jobs (ci-macos, msrv-macos) should use GitHub-hosted runners
-    let macos_runs_on = "runs-on: macos-latest";
+    // Fork PRs stay on GitHub-hosted macos-latest. Trusted jobs use patchloom-mac-1.
+    let macos_runs_on = "fromJSON(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && '[\"macos-latest\"]' || '[\"self-hosted\",\"macOS\",\"ARM64\"]')";
     assert_eq!(
         ci.matches(macos_runs_on).count(),
         2,
-        "ci.yml should have exactly 2 macOS jobs on macos-latest"
+        "ci.yml should route both macOS jobs: fork PRs to macos-latest, trusted jobs to patchloom-mac-1"
     );
 }
 

@@ -12,12 +12,14 @@
 //! Windows re-parsers are a separate pair, not entries in that prefix list:
 //! `cmd` / `cmd.exe` with `/c` or `/k`, and `powershell` / `pwsh` (optional `.exe`)
 //! with `-Command`, `-c`, `/Command`, or `/c`. One adjacent command-string quote
-//! is skipped for that pair. `bash -c` and `sh -c` peel one command string.
-//! Flags may sit between the shell name and `-c` (`--noprofile`, `--norc`,
-//! `-l`). `-lc` is that same `-c`. An unquoted script is one word
+//! is skipped for that pair. `bash -c`, `sh -c`, `zsh -c`, and `fish -c` peel
+//! one command string. `zsh -o NO_NOMATCH -c` skips that option pair. dash,
+//! ash, ksh, mksh, and yash use the same peel. `--noprofile` and `--norc`
+//! before `-c` are bash and sh. `-lc` is that `-c` only when `l` is in the
+//! row's short slice (not dash or yash). An unquoted script is one word
 //! (`bash -c python` rewrites `python`; `bash -c sudo python` does not). A
 //! `"` or `'` is skipped only when horizontal whitespace separates it from
-//! `-c`. `echo` inside that string stays the command.
+//! the command flag. `echo` inside that string stays the command.
 //! It is **not** command position when it is an argument (`uv pip`, `cmd /c echo python`)
 //! or inside a longer word (`pipenv`).
 //!
@@ -31,10 +33,23 @@
 //! Known limitations:
 //! - `cmd /c echo python` does not rewrite `python`. The invocable token is `echo`.
 //! - Quotes are not peeled for `eval` (`eval "pip"` stays a non-match). The quote
-//!   skip applies only after a Windows command flag or `bash -c` / `sh -c`.
-//! - `--noprofile`, `--norc`, and `-l` before `-c` are peeled. `-lc` is
-//!   that same `-c`. A long option that takes the next word (`--rcfile FILE`)
-//!   still stops the walk.
+//!   skip applies after a Windows command flag or any command-string row
+//!   (bash, sh, zsh, fish, dash, ash, ksh, mksh, and yash).
+//! - `--noprofile` and `--norc` before `-c` are peeled for bash and sh.
+//!   `-lc` is `-c` only on rows whose short slice includes `l`. A long option
+//!   that takes the next word (`--rcfile FILE`) still stops the walk. A
+//!   boolean long after `-c` (`bash -c --noprofile`) is not an option.
+//! - Attached zsh `-oVALUE` (`zsh -oNO_NOMATCH -c`) is one token and does not
+//!   peel. mksh `-T` is not a boolean and not a value letter (`mksh -T -c`,
+//!   `mksh -Tc`). `zsh -b` and `zsh -bc` do not peel: `b` is outside the zsh
+//!   short slice, including inside a cluster.
+//! - A man-page letter or `--help` / `--version` is not skipped unless that
+//!   binary still runs `-c`. `dash -q`, `dash -hc`, `dash --help`, `fish -v`,
+//!   `fish --version`, `yash -V`, `yash --help`, `zsh --version`,
+//!   `mksh --version`, and `ksh93 --version` do not peel. Fish `+o` and
+//!   `fish -cl` do not peel. `fish -lc` does. Fish `--debug` and
+//!   `--init-command` consume the next word and are not reparsed.
+//!   `fish --command=python` is one token.
 
 /// Transparent prefixes that may appear before a command without making the
 /// next token an argument.
@@ -175,11 +190,13 @@ pub fn is_command_position(content: &str, start: usize, end: usize) -> bool {
 
         // Before generic `-` flags. `-c` / `-Command` are option flags for every
         // program; peeling them first would forget which shell owned the flag.
-        // Cmd, PowerShell, bash, and sh stay off `TRANSPARENT_PREFIXES`:
-        // `cmd python` and `sh script` are arguments. Only the command flag peels.
-        // Unquoted `bash -c` / `sh -c` runs one word. If that word is already in
-        // `rest`, the candidate is a positional (`bash -c sudo python`). Do not
-        // peel the word, or a later `sh -c`, and then the outer `-c`.
+        // Cmd, PowerShell, and command-string shells stay off
+        // `TRANSPARENT_PREFIXES`: `cmd python` and `sh script` are arguments.
+        // Only the command flag peels. An unquoted command string is one word.
+        // If that word is already in `rest`, the candidate is a positional
+        // (`bash -c sudo python`, `zsh -o NO_NOMATCH -c sudo python`,
+        // `fish -c -x python`). Do not peel the word, or a later shell, and
+        // then the outer `-c`.
         if unquoted_bash_c_hides_candidate(rest) {
             return false;
         }
@@ -189,7 +206,7 @@ pub fn is_command_position(content: &str, start: usize, end: usize) -> bool {
             rest = peeled;
             continue;
         }
-        if let Some(peeled) = try_peel_bash_or_sh_c(rest) {
+        if let Some(peeled) = try_peel_command_string_c(rest) {
             debug_assert!(peeled.len() < rest.len());
             rest = peeled;
             continue;
@@ -744,47 +761,410 @@ fn try_peel_windows_command_reparser(rest: &str) -> Option<&str> {
     None
 }
 
-/// Peel `bash -c` or `sh -c` from the end of `rest`.
+/// How `-c` binds the command string.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommandStringBind {
+    /// Options first. The command string is the first operand after that
+    /// scan. A `c` cluster is `-c` only when every other letter is in
+    /// `boolean_shorts` (`-xc` peels, `-bc` does not).
+    FirstOperand,
+    /// The word after `-c` or `--command` is the command, even if it looks
+    /// like a flag. A cluster counts only when `c` is the last letter.
+    ImmediateNextWord,
+}
+
+struct ShellC {
+    names: &'static [&'static str],
+    bind: CommandStringBind,
+    /// `+letter` is the off-form of the same short. False for fish.
+    plus_form: bool,
+    /// Short letters, other than `c`, that consume the next word.
+    value_letters: &'static [u8],
+    /// Long options that consume the next word and are not command strings.
+    value_long: &'static [&'static str],
+    /// Boolean longs that may sit before `-c`. Anything else stops
+    /// (`--rcfile FILE` included).
+    boolean_long: &'static [&'static str],
+    /// Command flags besides `-c` and a qualifying `c` cluster.
+    command_long: &'static [&'static str],
+    /// No-value shorts this shell accepts before `-c`. Not inherited.
+    boolean_shorts: &'static [u8],
+}
+
+/// Bash and the token `sh` only. Other rows must not use this alphabet.
+const BASH_BOOLEAN_SHORTS: &[u8] = b"abefhkmnptuvxBCEHPTilrsDc";
+
+const BASH_BOOLEAN_LONG: &[&str] = &[
+    "--noprofile",
+    "--norc",
+    "--login",
+    "--posix",
+    "--restricted",
+    "--verbose",
+    "--noediting",
+    "--debugger",
+    "--help",
+    "--version",
+    "--dump-po-strings",
+    "--dump-strings",
+];
+
+const COMMAND_STRING_SHELLS: &[ShellC] = &[
+    ShellC {
+        names: &["bash"],
+        bind: CommandStringBind::FirstOperand,
+        plus_form: true,
+        value_letters: b"oO",
+        value_long: &[],
+        boolean_long: BASH_BOOLEAN_LONG,
+        command_long: &[],
+        boolean_shorts: BASH_BOOLEAN_SHORTS,
+    },
+    ShellC {
+        names: &["sh"],
+        bind: CommandStringBind::FirstOperand,
+        plus_form: true,
+        value_letters: b"oO",
+        value_long: &[],
+        boolean_long: BASH_BOOLEAN_LONG,
+        command_long: &[],
+        boolean_shorts: BASH_BOOLEAN_SHORTS,
+    },
+    ShellC {
+        names: &["dash"],
+        bind: CommandStringBind::FirstOperand,
+        plus_form: true,
+        value_letters: b"o",
+        value_long: &[],
+        boolean_long: &[],
+        command_long: &[],
+        boolean_shorts: b"aCefnuvxIimVEbp",
+    },
+    ShellC {
+        names: &["ash"],
+        bind: CommandStringBind::FirstOperand,
+        plus_form: true,
+        value_letters: b"o",
+        value_long: &[],
+        boolean_long: &["--version"],
+        command_long: &[],
+        boolean_shorts: b"ilCabefmnuvxs",
+    },
+    ShellC {
+        names: &["ksh", "ksh93"],
+        bind: CommandStringBind::FirstOperand,
+        plus_form: true,
+        value_letters: b"o",
+        value_long: &[],
+        boolean_long: &[],
+        command_long: &[],
+        boolean_shorts: b"abefhiklmnprstuvxBCDEGH",
+    },
+    ShellC {
+        names: &["rksh", "rksh93"],
+        bind: CommandStringBind::FirstOperand,
+        plus_form: true,
+        value_letters: b"o",
+        value_long: &[],
+        boolean_long: &[],
+        command_long: &[],
+        boolean_shorts: b"abefhiklmnpstuvxBCDEGH",
+    },
+    ShellC {
+        names: &["mksh", "lksh"],
+        bind: CommandStringBind::FirstOperand,
+        plus_form: true,
+        value_letters: b"o",
+        value_long: &[],
+        boolean_long: &[],
+        command_long: &[],
+        boolean_shorts: b"abCefhiklmnprUuvXx",
+    },
+    ShellC {
+        names: &["oksh", "pdksh"],
+        bind: CommandStringBind::FirstOperand,
+        plus_form: true,
+        value_letters: b"o",
+        value_long: &[],
+        boolean_long: &[],
+        command_long: &[],
+        boolean_shorts: b"abCefhkmnpsuvXx",
+    },
+    ShellC {
+        names: &["yash"],
+        bind: CommandStringBind::FirstOperand,
+        plus_form: true,
+        value_letters: b"o",
+        value_long: &[],
+        boolean_long: &[],
+        command_long: &["--cmdline"],
+        boolean_shorts: b"abCefmnsuvx",
+    },
+    ShellC {
+        names: &["zsh"],
+        bind: CommandStringBind::FirstOperand,
+        plus_form: true,
+        value_letters: b"o",
+        value_long: &[],
+        boolean_long: &[],
+        command_long: &[],
+        boolean_shorts: b"0123456789BCDEFGIilsx",
+    },
+    ShellC {
+        names: &["fish"],
+        bind: CommandStringBind::ImmediateNextWord,
+        plus_form: false,
+        value_letters: b"Cdop",
+        value_long: &["--debug", "--debug-output", "--profile", "--init-command"],
+        boolean_long: &[
+            "--help",
+            "--interactive",
+            "--login",
+            "--no-config",
+            "--no-execute",
+            "--private",
+        ],
+        command_long: &["--command"],
+        boolean_shorts: b"hilnNP",
+    },
+];
+
+fn command_string_shell(token: &str) -> Option<&'static ShellC> {
+    let base = token.rsplit(['/', '\\']).next().unwrap_or(token);
+    let base = base.strip_suffix(".exe").unwrap_or(base);
+    COMMAND_STRING_SHELLS
+        .iter()
+        .find(|row| row.names.contains(&base))
+}
+
+fn row_uses_bash_shorts(row: &ShellC) -> bool {
+    row.names.contains(&"bash") || row.names.contains(&"sh")
+}
+
+/// Peel one command-string shell from the end of `rest`.
 ///
 /// Separate from the Windows walker: `-c` is case-sensitive, and `{` is not a
-/// quote. A spaced `"` or `'` is a command-string opener (`bash -c "python"`).
-/// A quote glued to a flag (`bash -c"python"`, `bash -lc"python"`,
-/// `bash -c -x"python"`) is one shell word. The closer of a quoted option
-/// value (`"pipefail"`) still drops. `echo` inside a real command string
-/// stays the command.
-fn try_peel_bash_or_sh_c(rest: &str) -> Option<&str> {
+/// quote. A spaced `"` or `'` is a command-string opener (`bash -c "python"`,
+/// `fish -c "python"`). A quote glued to a flag is one shell word. The closer
+/// of a quoted option value (`"pipefail"`) still drops.
+fn try_peel_command_string_c(rest: &str) -> Option<&str> {
     let rest = trim_hws(rest);
-    // Opener only when spaced. A closer on a quoted option value still drops.
-    // A quote glued to a flag does not.
     let mut rest = strip_trailing_shell_quote(rest).unwrap_or(rest);
     rest = trim_hws(rest);
-    loop {
-        if let Some(peeled) = bash_or_sh_before_c(rest) {
-            return Some(peeled);
-        }
-        let (start, token) = last_shell_token(rest)?;
-        if token == "--" || (is_bash_short_option(token) && !bash_short_takes_value(token)) {
-            let next = trim_hws(&rest[..start]);
-            if next.len() >= rest.len() {
-                return None;
-            }
-            rest = next;
+    let toks = tokenize_command_string(rest)?;
+    for i in (0..toks.len()).rev() {
+        let Some(row) = command_string_shell(toks[i].text) else {
+            continue;
+        };
+        if !row_consumes_through_end(row, &toks[i + 1..]) {
             continue;
         }
-        // Option value, possibly quoted (`-o "pipefail"`). The candidate is
-        // the command only when that value is already in `rest`.
-        let left = trim_hws(&rest[..start]);
-        let left = strip_spaced_shell_quote(left).map(trim_hws).unwrap_or(left);
-        let (flag_start, flag) = last_shell_token(left)?;
-        if !(is_bash_short_option(flag) && bash_short_takes_value(flag)) {
-            return None;
+        let Some(path_start) = bash_or_sh_path_start(rest, toks[i].start) else {
+            continue;
+        };
+        if path_start >= rest.len() {
+            continue;
         }
-        let next = trim_hws(&left[..flag_start]);
-        if next.len() >= rest.len() {
-            return None;
-        }
-        rest = next;
+        return Some(&rest[..path_start]);
     }
+    None
+}
+
+struct CToken<'a> {
+    start: usize,
+    text: &'a str,
+}
+
+/// Tokens of `rest`, quote wrappers removed. `None` when a quote is glued to
+/// a flag (`bash -c"python"`), which is one shell word.
+fn tokenize_command_string(rest: &str) -> Option<Vec<CToken<'_>>> {
+    let mut toks = Vec::new();
+    let mut cur = rest;
+    loop {
+        cur = trim_hws(cur);
+        if cur.is_empty() {
+            break;
+        }
+        if let Some(stripped) = strip_spaced_shell_quote(cur) {
+            cur = stripped;
+            continue;
+        }
+        if let Some(stripped) = strip_trailing_shell_quote(cur) {
+            cur = stripped;
+            continue;
+        }
+        // `C:\Git\bin\sh` ends the token walk at `\`. The basename is already
+        // collected; `bash_or_sh_path_start` owns the prefix.
+        let Some((start, text)) = last_c_shell_token(cur) else {
+            break;
+        };
+        if text.is_empty() || start >= cur.len() {
+            return None;
+        }
+        toks.push(CToken { start, text });
+        cur = &cur[..start];
+    }
+    toks.reverse();
+    Some(toks)
+}
+
+/// `last_shell_token`, plus a leading `+` so `+o` stays one flag.
+/// `+` is not a generic token character.
+fn last_c_shell_token(s: &str) -> Option<(usize, &str)> {
+    let (start, token) = last_shell_token(s)?;
+    if start > 0 && s.as_bytes()[start - 1] == b'+' {
+        let plus_at = start - 1;
+        let boundary = plus_at == 0 || !is_token_char(s.as_bytes()[plus_at - 1]);
+        if boundary {
+            return Some((plus_at, &s[plus_at..start + token.len()]));
+        }
+    }
+    Some((start, token))
+}
+
+fn row_consumes_through_end(row: &ShellC, after: &[CToken<'_>]) -> bool {
+    let mut i = 0;
+    let mut saw_command = false;
+    while i < after.len() {
+        let tok = after[i].text;
+        if !saw_command {
+            if is_command_flag(row, tok) {
+                saw_command = true;
+                i += 1;
+                if row.bind == CommandStringBind::ImmediateNextWord {
+                    return i == after.len();
+                }
+                continue;
+            }
+            if is_value_flag(row, tok) {
+                if i + 1 >= after.len() {
+                    return false;
+                }
+                i += 2;
+                continue;
+            }
+            if is_boolean_flag(row, tok) {
+                i += 1;
+                continue;
+            }
+            return false;
+        }
+        if tok == "--" {
+            return i + 1 == after.len();
+        }
+        if is_value_flag(row, tok) {
+            if i + 1 >= after.len() {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        // Boolean longs are options only before the command flag.
+        // `bash -c --noprofile` does not run the next word.
+        if is_boolean_short(row, tok) {
+            i += 1;
+            continue;
+        }
+        return false;
+    }
+    saw_command
+}
+
+fn is_command_flag(row: &ShellC, token: &str) -> bool {
+    if token == "-c" || row.command_long.contains(&token) {
+        return true;
+    }
+    if row_uses_bash_shorts(row) {
+        return is_bash_c_cluster(token);
+    }
+    is_row_c_cluster(row, token)
+}
+
+fn is_row_c_cluster(row: &ShellC, token: &str) -> bool {
+    let Some((is_plus, body)) = short_body(token) else {
+        return false;
+    };
+    if is_plus || body.len() < 2 || !body.contains('c') {
+        return false;
+    }
+    if body.bytes().any(|b| row.value_letters.contains(&b)) {
+        return false;
+    }
+    match row.bind {
+        CommandStringBind::FirstOperand => body
+            .bytes()
+            .all(|b| b == b'c' || row.boolean_shorts.contains(&b)),
+        CommandStringBind::ImmediateNextWord => {
+            body.as_bytes().last() == Some(&b'c')
+                && body.as_bytes()[..body.len() - 1]
+                    .iter()
+                    .all(|b| row.boolean_shorts.contains(b))
+        }
+    }
+}
+
+fn is_boolean_long(row: &ShellC, token: &str) -> bool {
+    if row_uses_bash_shorts(row) {
+        return is_bash_long_flag_without_value(token);
+    }
+    row.boolean_long.contains(&token)
+}
+
+fn is_boolean_flag(row: &ShellC, token: &str) -> bool {
+    is_boolean_long(row, token) || is_boolean_short(row, token)
+}
+
+/// No-value short, including a `plus_form` off-flag. Not a boolean long.
+fn is_boolean_short(row: &ShellC, token: &str) -> bool {
+    let Some((is_plus, body)) = short_body(token) else {
+        return false;
+    };
+    if is_plus && !row.plus_form {
+        return false;
+    }
+    if row_uses_bash_shorts(row) {
+        if is_plus {
+            return bash_body_is_known_short(body) && !bash_body_takes_value(body);
+        }
+        return is_bash_short_option(token) && !bash_short_takes_value(token);
+    }
+    body.bytes().all(|b| row.boolean_shorts.contains(&b))
+}
+
+fn is_value_flag(row: &ShellC, token: &str) -> bool {
+    if row.value_long.contains(&token) {
+        return true;
+    }
+    let Some((is_plus, body)) = short_body(token) else {
+        return false;
+    };
+    if is_plus && !row.plus_form {
+        return false;
+    }
+    if row_uses_bash_shorts(row) {
+        if is_plus {
+            return bash_body_is_known_short(body) && bash_body_takes_value(body);
+        }
+        return is_bash_short_option(token) && bash_short_takes_value(token);
+    }
+    let has_value = body.bytes().any(|b| row.value_letters.contains(&b));
+    has_value
+        && body
+            .bytes()
+            .all(|b| row.value_letters.contains(&b) || row.boolean_shorts.contains(&b))
+}
+
+fn short_body(token: &str) -> Option<(bool, &str)> {
+    let (is_plus, body) = if let Some(body) = token.strip_prefix('+') {
+        (true, body)
+    } else {
+        let body = token.strip_prefix('-')?;
+        (false, body)
+    };
+    if body.is_empty() || body.starts_with('-') || body.starts_with('+') {
+        return None;
+    }
+    Some((is_plus, body))
 }
 
 /// Drop one trailing `"` or `'`.
@@ -830,39 +1210,10 @@ fn strip_spaced_shell_quote(rest: &str) -> Option<&str> {
     Some(&rest[..rest.len() - 1])
 }
 
-fn bash_or_sh_before_c(rest: &str) -> Option<&str> {
-    let (flag_start, flag) = last_shell_token(rest)?;
-    if !is_bash_c_flag(flag) {
-        return None;
-    }
-    let mut left = trim_hws(&rest[..flag_start]);
-    loop {
-        if left.is_empty() {
-            return None;
-        }
-        let (tok_start, token) = last_shell_token(left)?;
-        if is_bash_or_sh(token) {
-            let path_start = bash_or_sh_path_start(left, tok_start)?;
-            if path_start >= rest.len() {
-                return None;
-            }
-            return Some(&rest[..path_start]);
-        }
-        if is_flag_before_bash_c(token) {
-            left = trim_hws(&left[..tok_start]);
-            continue;
-        }
-        return None;
-    }
-}
-
-/// `-c` as its own word, or a short cluster that includes `c` (`-lc`).
-fn is_bash_c_flag(token: &str) -> bool {
-    token == "-c" || is_bash_c_cluster(token)
-}
-
 /// `-lc` is `-l` and `-c` in one word. `o` and `O` take the next word,
 /// so a cluster that contains them is not this flag.
+///
+/// Bash and `sh` only. Other rows use [`is_row_c_cluster`].
 fn is_bash_c_cluster(token: &str) -> bool {
     let Some(body) = token.strip_prefix('-') else {
         return false;
@@ -876,47 +1227,8 @@ fn is_bash_c_cluster(token: &str) -> bool {
     is_bash_short_option(token)
 }
 
-/// Flag between the shell name and `-c`. Long options here do not take
-/// the next word. `--rcfile FILE` stops the walk.
-fn is_flag_before_bash_c(token: &str) -> bool {
-    if is_bash_long_flag_without_value(token) {
-        return true;
-    }
-    is_bash_short_option(token) && !bash_short_takes_value(token) && !is_bash_c_flag(token)
-}
-
 fn is_bash_long_flag_without_value(token: &str) -> bool {
-    matches!(
-        token,
-        "--noprofile"
-            | "--norc"
-            | "--login"
-            | "--posix"
-            | "--restricted"
-            | "--verbose"
-            | "--noediting"
-            | "--debugger"
-            | "--help"
-            | "--version"
-            | "--dump-po-strings"
-            | "--dump-strings"
-    )
-}
-
-/// Words that follow the command `-c`, after flags between the shell and it.
-fn words_after_bash_c<'a>(words: &'a [&'a str]) -> Option<&'a [&'a str]> {
-    let mut i = 0;
-    while i < words.len() {
-        if is_bash_c_flag(words[i]) {
-            return Some(&words[i + 1..]);
-        }
-        if is_flag_before_bash_c(words[i]) {
-            i += 1;
-            continue;
-        }
-        return None;
-    }
-    None
+    BASH_BOOLEAN_LONG.contains(&token)
 }
 
 /// Byte index where an unquoted shell path starts (`bash`, `sh`, `cmd.exe`).
@@ -1007,21 +1319,19 @@ fn extended_prefix_boundary(b: u8) -> bool {
     )
 }
 
-/// True when an unquoted `bash -c` / `sh -c` already has its command word in
+/// True when an unquoted command string already has its command word in
 /// `rest`, so the candidate is only a positional or an option value.
 ///
-/// Tokens between `-c` and that word must be bash invocation options (`-x`,
-/// `-e`, `--`, other single-letter flags) or the value of `-o` / `-O`. A
-/// non-option word is the whole command string. Do not recognize another
-/// `sh -c` behind it. A quote means the script is quoted; that path still peels.
+/// The shell row is the same table as the peel. Otherwise
+/// `zsh -o NO_NOMATCH -c sudo python` would peel `sudo` and rewrite `python`.
 fn unquoted_bash_c_hides_candidate(rest: &str) -> bool {
     let frag = current_command_fragment(rest);
     let words: Vec<&str> = frag.split([' ', '\t']).filter(|w| !w.is_empty()).collect();
     let mut i = 0;
     while i + 1 < words.len() {
-        if bash_word(words[i]).is_some()
-            && let Some(after) = words_after_bash_c(&words[i + 1..])
-            && unquoted_gap_hides(after)
+        if let Some(row) = command_string_word(words[i])
+            && let Some(after) = words_after_command_flag(row, &words[i + 1..])
+            && unquoted_gap_hides(row, after)
         {
             return true;
         }
@@ -1047,21 +1357,61 @@ fn current_command_fragment(rest: &str) -> &str {
     rest
 }
 
-/// `after` is the words that follow unquoted `bash -c` / `sh -c`.
+/// Words that follow the command flag, after flags and value pairs before it.
+fn words_after_command_flag<'a>(row: &ShellC, words: &'a [&'a str]) -> Option<&'a [&'a str]> {
+    let mut i = 0;
+    while i < words.len() {
+        let word = words[i];
+        if is_command_flag(row, word) {
+            return Some(&words[i + 1..]);
+        }
+        if is_value_flag(row, word) {
+            if i + 1 >= words.len() {
+                return None;
+            }
+            i += 2;
+            continue;
+        }
+        if is_boolean_flag(row, word) {
+            i += 1;
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+/// `after` is the words that follow the command flag.
 ///
-/// True when the command string is already one of those words, or the
-/// candidate would be the value of `-o` / `-O` rather than the command.
-fn unquoted_gap_hides(after: &[&str]) -> bool {
+/// For [`CommandStringBind::FirstOperand`], boolean shorts and value pairs
+/// are still shell options. Boolean longs are not. The first other word is
+/// the script. For [`CommandStringBind::ImmediateNextWord`], an unquoted
+/// first word is the whole script (`fish -c sudo python`, `fish -c -x python`).
+/// A word that contains a quote is inside the command string, so the peel
+/// can enter it (`fish -c "sudo python"`).
+fn unquoted_gap_hides(row: &ShellC, after: &[&str]) -> bool {
+    if row.bind == CommandStringBind::ImmediateNextWord {
+        let Some(word) = after.first() else {
+            return false;
+        };
+        if !word_has_shell_quote(word) {
+            return true;
+        }
+        if let Some(inner) = command_string_word(word) {
+            return quoted_shell_hides(inner, &after[1..]);
+        }
+        return false;
+    }
     let mut i = 0;
     while i < after.len() {
         let word = after[i];
         // `"sh` is still `sh`. A quoted non-shell (`"sudo`) is the script.
-        if bash_word(word).is_some() {
+        if let Some(inner) = command_string_word(word) {
             // A leading quote means this shell is inside the script. An
-            // unquoted `sh` is the whole command string, so later words are
-            // positionals (`bash -c sh -c python`).
-            if word_has_shell_quote(word) && i + 1 < after.len() && after[i + 1] == "-c" {
-                return unquoted_gap_hides(&after[i + 2..]);
+            // unquoted shell word is the whole command string, so later words
+            // are positionals (`bash -c sh -c python`).
+            if word_has_shell_quote(word) {
+                return quoted_shell_hides(inner, &after[i + 1..]);
             }
             return true;
         }
@@ -1072,17 +1422,17 @@ fn unquoted_gap_hides(after: &[&str]) -> bool {
             // `--` ends options. The next word is the command string.
             return i + 1 < after.len() && !word_has_shell_quote(after[i + 1]);
         }
-        if is_bash_short_option(word) {
-            if bash_short_takes_value(word) {
-                if i + 1 >= after.len() {
-                    return true;
-                }
-                if word_has_shell_quote(after[i + 1]) {
-                    return false;
-                }
-                i += 2;
-                continue;
+        if is_value_flag(row, word) {
+            if i + 1 >= after.len() {
+                return true;
             }
+            if word_has_shell_quote(after[i + 1]) {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if is_boolean_short(row, word) {
             i += 1;
             continue;
         }
@@ -1091,11 +1441,23 @@ fn unquoted_gap_hides(after: &[&str]) -> bool {
     false
 }
 
+/// Quoted shell word inside a command string. Skip that row's flags and
+/// value pairs, then hide from the words after its command flag.
+///
+/// No command flag means the shell word is the script (`bash -c "sh python"`).
+fn quoted_shell_hides(inner: &ShellC, after_shell: &[&str]) -> bool {
+    match words_after_command_flag(inner, after_shell) {
+        Some(after_flag) => unquoted_gap_hides(inner, after_flag),
+        None => true,
+    }
+}
+
 fn word_has_shell_quote(word: &str) -> bool {
     word.as_bytes().contains(&b'"') || word.as_bytes().contains(&b'\'')
 }
 
-/// Invocation cluster bash accepts (`-x`, `-xe`, `-c`). Not `--` and not `-z`.
+/// Invocation cluster bash and `sh` accept (`-x`, `-xe`, `-c`). Not `--` and
+/// not `-z`. Other command-string rows must not call this.
 ///
 /// `c` stays in the set because `bash -c -c` / `bash -c -xc` still run the
 /// following word. `o` and `O` take that word as an option value instead.
@@ -1103,11 +1465,15 @@ fn is_bash_short_option(token: &str) -> bool {
     let Some(body) = token.strip_prefix('-') else {
         return false;
     };
-    if body.is_empty() || body.starts_with('-') {
-        return false;
-    }
-    body.bytes()
-        .all(|b| b"abefhkmnptuvxBCEHPTilrsDc".contains(&b) || b == b'o' || b == b'O')
+    bash_body_is_known_short(body)
+}
+
+fn bash_body_is_known_short(body: &str) -> bool {
+    !body.is_empty()
+        && !body.starts_with('-')
+        && body
+            .bytes()
+            .all(|b| BASH_BOOLEAN_SHORTS.contains(&b) || b == b'o' || b == b'O')
 }
 
 /// `-o`, `-O`, and a cluster with `o` or `O` anywhere (`-ox`, `-Ox`) take
@@ -1116,11 +1482,15 @@ fn bash_short_takes_value(token: &str) -> bool {
     let Some(body) = token.strip_prefix('-') else {
         return false;
     };
-    !body.starts_with('-') && body.bytes().any(|b| b == b'o' || b == b'O')
+    !body.starts_with('-') && bash_body_takes_value(body)
+}
+
+fn bash_body_takes_value(body: &str) -> bool {
+    body.bytes().any(|b| b == b'o' || b == b'O')
 }
 
 /// Shell basename, after one leading quote so `"sh` still matches `sh`.
-fn bash_word(word: &str) -> Option<&str> {
+fn command_string_word(word: &str) -> Option<&'static ShellC> {
     let word = word
         .strip_prefix('"')
         .or_else(|| word.strip_prefix('\''))
@@ -1129,17 +1499,7 @@ fn bash_word(word: &str) -> Option<&str> {
         .strip_suffix('"')
         .or_else(|| word.strip_suffix('\''))
         .unwrap_or(word);
-    if is_bash_or_sh(word) {
-        Some(word)
-    } else {
-        None
-    }
-}
-
-fn is_bash_or_sh(token: &str) -> bool {
-    let base = token.rsplit(['/', '\\']).next().unwrap_or(token);
-    let base = base.strip_suffix(".exe").unwrap_or(base);
-    base == "bash" || base == "sh"
+    command_string_shell(word)
 }
 
 fn peel_after_flag(rest: &str, opener: Option<char>) -> Option<&str> {
@@ -2310,6 +2670,181 @@ mod tests {
             assert_eq!(n, 0, "rewrote {input:?} -> {out:?}");
             assert_eq!(out, input, "bytes changed for {input:?}");
         }
+    }
+
+    fn assert_python_cases(rewrites: &[(&str, &str)], unchanged: &[&str]) {
+        for (input, expected) in rewrites {
+            let (out, n) = rewrite_python(input);
+            assert_eq!(n, 1, "count input={input:?} out={out:?}");
+            assert_eq!(out, *expected, "text input={input:?}");
+        }
+        for input in unchanged {
+            let (out, n) = rewrite_python(input);
+            assert_eq!(n, 0, "rewrote {input:?} -> {out:?}");
+            assert_eq!(out, *input, "bytes changed for {input:?}");
+        }
+    }
+
+    #[test]
+    fn zsh_and_fish_c_rewrite_the_inner_program() {
+        assert_python_cases(
+            &[
+                ("zsh -c python script.py\n", "zsh -c python3 script.py\n"),
+                (
+                    "zsh -o NO_NOMATCH -c python script.py\n",
+                    "zsh -o NO_NOMATCH -c python3 script.py\n",
+                ),
+                (
+                    "/bin/zsh -o NO_NOMATCH -c python script.py\n",
+                    "/bin/zsh -o NO_NOMATCH -c python3 script.py\n",
+                ),
+                ("fish -c python script.py\n", "fish -c python3 script.py\n"),
+                (
+                    "fish -c \"python script.py\"\n",
+                    "fish -c \"python3 script.py\"\n",
+                ),
+            ],
+            &[
+                "zsh -c \"echo python\"\n",
+                "fish -c \"echo python\"\n",
+                "zsh python\n",
+                "zsh -o NO_NOMATCH -c sudo python\n",
+            ],
+        );
+    }
+
+    #[test]
+    fn posix_c_shells_rewrite_the_inner_program() {
+        assert_python_cases(
+            &[
+                ("dash -c python\n", "dash -c python3\n"),
+                ("ash -c python\n", "ash -c python3\n"),
+                ("busybox ash -c python\n", "busybox ash -c python3\n"),
+                ("ksh -c python\n", "ksh -c python3\n"),
+                ("ksh93 -c python\n", "ksh93 -c python3\n"),
+                ("rksh -c python\n", "rksh -c python3\n"),
+                ("rksh93 -c python\n", "rksh93 -c python3\n"),
+                ("mksh -c python\n", "mksh -c python3\n"),
+                ("lksh -c python\n", "lksh -c python3\n"),
+                ("oksh -c python\n", "oksh -c python3\n"),
+                ("pdksh -c python\n", "pdksh -c python3\n"),
+                ("yash -c python\n", "yash -c python3\n"),
+                ("yash --cmdline python\n", "yash --cmdline python3\n"),
+                ("zsh.exe -c python\n", "zsh.exe -c python3\n"),
+                (
+                    "C:\\Git\\bin\\zsh.exe -o NO_NOMATCH -c python\n",
+                    "C:\\Git\\bin\\zsh.exe -o NO_NOMATCH -c python3\n",
+                ),
+                ("fish.exe -c python\n", "fish.exe -c python3\n"),
+                ("/usr/bin/fish -c python\n", "/usr/bin/fish -c python3\n"),
+                (
+                    "bash -o pipefail -c python\n",
+                    "bash -o pipefail -c python3\n",
+                ),
+                (
+                    "bash +o errexit -c python\n",
+                    "bash +o errexit -c python3\n",
+                ),
+                (
+                    "dash -o errexit -c python\n",
+                    "dash -o errexit -c python3\n",
+                ),
+                ("zsh +o NOMATCH -c python\n", "zsh +o NOMATCH -c python3\n"),
+                (
+                    "zsh -xo NO_NOMATCH -c python\n",
+                    "zsh -xo NO_NOMATCH -c python3\n",
+                ),
+                ("zsh -xc python\n", "zsh -xc python3\n"),
+                (
+                    "fish -o /tmp/log -c python\n",
+                    "fish -o /tmp/log -c python3\n",
+                ),
+                ("fish -d cats -c python\n", "fish -d cats -c python3\n"),
+                (
+                    "fish --debug cats -c python\n",
+                    "fish --debug cats -c python3\n",
+                ),
+                ("fish --command python\n", "fish --command python3\n"),
+                ("fish -l -c python\n", "fish -l -c python3\n"),
+                ("fish -lc python\n", "fish -lc python3\n"),
+                ("fish -h -c python\n", "fish -h -c python3\n"),
+                ("fish --help -c python\n", "fish --help -c python3\n"),
+                ("zsh -c -x python\n", "zsh -c -x python3\n"),
+                ("zsh -c \"sudo python\"\n", "zsh -c \"sudo python3\"\n"),
+                ("fish -c \"sudo python\"\n", "fish -c \"sudo python3\"\n"),
+                (
+                    "fish --command \"sudo python\"\n",
+                    "fish --command \"sudo python3\"\n",
+                ),
+                (
+                    "bash -c \"zsh -o NO_NOMATCH -c python\"\n",
+                    "bash -c \"zsh -o NO_NOMATCH -c python3\"\n",
+                ),
+                (
+                    "bash -c \"fish -l -c python\"\n",
+                    "bash -c \"fish -l -c python3\"\n",
+                ),
+                ("fish -c \"sh -c python\"\n", "fish -c \"sh -c python3\"\n"),
+            ],
+            &[
+                "bash -c --noprofile python\n",
+                "sh -c --version python\n",
+                "ash -c --version python\n",
+                "fish -c \"sh -c sudo python\"\n",
+                "bash -c \"sh -c sudo python\"\n",
+                "zsh -b -c python\n",
+                "zsh -bc python\n",
+                "dash -h -c python\n",
+                "dash -hc python\n",
+                "dash -q -c python\n",
+                "dash --help -c python\n",
+                "busybox ash -h -c python\n",
+                "mksh -T -c python\n",
+                "mksh -Tc python\n",
+                "mksh -T /dev/tty -c python\n",
+                "mksh --version -c python\n",
+                "ksh93 -T -c python\n",
+                "ksh93 --version -c python\n",
+                "ksh -R xref -c python\n",
+                "ksh93 -R xref -c python\n",
+                "yash -k -c python\n",
+                "yash -V -c python\n",
+                "yash --help -c python\n",
+                "zsh --version -c python\n",
+                "fish -v -c python\n",
+                "fish --version -c python\n",
+                "fish +o /tmp/log -c python\n",
+                "fish -cl python\n",
+                "zsh -oNO_NOMATCH -c python\n",
+                "zsh -O extglob -c python\n",
+                "fish -c -x python\n",
+                "fish -c sudo python\n",
+                "fish -C \"echo python\" -c true\n",
+                "fish --command=python\n",
+                "bash --rcfile /tmp/rc -c python\n",
+                "\"zsh\" -c python\n",
+                "ZSH -c python\n",
+                "foo:zsh -c python\n",
+                "yash python\n",
+            ],
+        );
+    }
+
+    #[test]
+    fn non_posix_c_shells_stay_unpeeled() {
+        assert_python_cases(
+            &[],
+            &[
+                "csh -c python\n",
+                "tcsh -c python\n",
+                "nu -c python\n",
+                "elvish -c python\n",
+                "rc -c python\n",
+                "ion -c python\n",
+                "xonsh -c python\n",
+                "hush -c python\n",
+            ],
+        );
     }
 
     #[test]
