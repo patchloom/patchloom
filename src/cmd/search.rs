@@ -1298,6 +1298,11 @@ mod tests {
         );
         assert!(m.text.contains("fn main()"), "text: {}", m.text);
         assert!(
+            m.text.contains("println!(\"hello\");"),
+            "text should include middle line: {}",
+            m.text
+        );
+        assert!(
             m.text.contains('}'),
             "text should span to closing brace: {}",
             m.text
