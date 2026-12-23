@@ -5262,7 +5262,8 @@ fn test_tx_doc_set_ini() {
 
     let body = fs::read_to_string(&ini).unwrap();
     assert!(body.contains("[server]"), "{body}");
-    assert!(body.contains("port=443"), "{body}");
+    assert!(body.contains("port=443\n"), "{body}");
+    assert!(!body.contains("port=80"), "{body}");
 }
 
 /// #2533: `doc set --glob '**/package.json' version 2.0.0` walks, does not dest-glob.

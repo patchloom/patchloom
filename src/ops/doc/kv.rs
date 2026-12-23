@@ -1849,9 +1849,12 @@ mod tests {
         let mut new = old.clone();
         new["server"]["port"] = json!("443");
         let out = serialize_kv_preserving(orig, &old, &new, FileFormat::Ini).unwrap();
-        assert!(out.contains("# c"));
-        assert!(out.contains("[server]"));
-        assert!(out.contains("port=443"));
+        assert!(out.contains("# c\n"), "{out:?}");
+        assert!(out.contains("[server]\n"), "{out:?}");
+        assert!(out.contains("port=443\n"), "{out:?}");
+        assert!(!out.contains("port=80"), "{out:?}");
+        let got = parse_kv(&out, FileFormat::Ini).unwrap();
+        assert_eq!(got["server"]["port"], json!("443"), "{out:?}");
     }
 
     #[test]
