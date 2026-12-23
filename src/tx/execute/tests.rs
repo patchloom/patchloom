@@ -3268,6 +3268,34 @@ fn agent_preset_rejects_a_second_match() {
 }
 
 #[test]
+fn command_position_zsh_c_rewrites_inner_program() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("sh.txt"),
+        "zsh -o NO_NOMATCH -c python script.py\n",
+    )
+    .unwrap();
+    let plan: crate::plan::Plan = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "operations": [{
+            "op": "replace",
+            "path": "sh.txt",
+            "old": "python",
+            "new": "python3",
+            "command_position": true
+        }]
+    }))
+    .unwrap();
+    let report = crate::tx::execute_plan_direct(plan, dir.path(), None).unwrap();
+    assert!(report.ok, "{report:?}");
+    assert!(report.applied, "{report:?}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("sh.txt")).unwrap(),
+        "zsh -o NO_NOMATCH -c python3 script.py\n"
+    );
+}
+
+#[test]
 fn agent_preset_command_position_replaces_one_token() {
     let dir = TempDir::new().unwrap();
     std::fs::write(dir.path().join("sh.txt"), "pip install\n").unwrap();

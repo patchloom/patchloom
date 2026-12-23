@@ -2063,6 +2063,34 @@ fn test_replace_contain_allows_in_workspace() {
 // -- command_position CLI surface (#1494 / MPI loop21) ----------------------
 
 #[test]
+fn test_replace_cli_command_position_fish_c() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("install.sh");
+    fs::write(&file, "fish -c python script.py\n").unwrap();
+
+    Command::cargo_bin("patchloom")
+        .unwrap()
+        .args(["--cwd"])
+        .arg(dir.path())
+        .args([
+            "replace",
+            "python",
+            "--new",
+            "python3",
+            "--command-position",
+            "install.sh",
+            "--apply",
+        ])
+        .assert()
+        .code(0);
+
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "fish -c python3 script.py\n"
+    );
+}
+
+#[test]
 fn test_replace_cli_command_position_apply() {
     let dir = TempDir::new().unwrap();
     let file = dir.path().join("install.sh");
