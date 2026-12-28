@@ -47,8 +47,18 @@ impl std::fmt::Display for ReadFail {
     }
 }
 
+#[cfg(test)]
 fn read_one_file(path: &str, lines: Option<LineRange>) -> Result<ReadOutput, ReadFail> {
-    let p = std::path::Path::new(path);
+    read_one_file_at(std::path::Path::new(path), path, lines)
+}
+
+fn read_one_file_at(
+    io: &std::path::Path,
+    display: &str,
+    lines: Option<LineRange>,
+) -> Result<ReadOutput, ReadFail> {
+    let p = io;
+    let path = display;
     // Classify the directory entry, not Path::exists() follow. Dangling
     // symlinks fail exists() and used to look like not_found; create would
     // then treat the same name as already_exists / invalid_input.
@@ -218,8 +228,7 @@ pub fn run(args: ReadArgs, global: &GlobalFlags) -> anyhow::Result<u8> {
         // spelling is not the file Windows opens.
         let resolved = crate::containment::path_for_io_entry(&resolved)
             .map_err(|err| anyhow::anyhow!("failed to resolve path {path}: {err}"))?;
-        let resolved_str = resolved.to_string_lossy();
-        match read_one_file(&resolved_str, parsed_lines) {
+        match read_one_file_at(&resolved, path, parsed_lines) {
             Ok(output) => {
                 if global.jsonl {
                     global.emit_json(&output)?;
@@ -420,6 +429,24 @@ mod tests {
         assert_eq!(result.start_line, 2);
         assert_eq!(result.end_line, 3);
         assert_eq!(result.total_lines, 3);
+    }
+
+    #[test]
+    fn read_json_path_is_the_typed_name() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("note.txt");
+        fs::write(&file, "alpha\nbeta\ngamma").unwrap();
+        let result = read_one_file_at(&file, "note.txt", Some((2, Some(3)))).unwrap();
+        assert_eq!(result.path, "note.txt");
+        assert_eq!(result.content, "beta\ngamma");
+        let missing = dir.path().join("missing.txt");
+        let err = read_one_file_at(&missing, "missing.txt", None).expect_err("missing");
+        assert!(err.msg.contains("missing.txt"), "{}", err.msg);
+        assert!(
+            !err.msg.contains(missing.to_str().unwrap()),
+            "error named the IO path: {}",
+            err.msg
+        );
     }
 
     #[test]
