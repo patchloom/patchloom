@@ -261,8 +261,18 @@ pub(crate) fn collect_issues_with_list(
             }
         });
 
+    let mut issues: Vec<TidyIssue> = file_issues.into_iter().flatten().collect();
+    // IO uses the resolved path. JSON and text name the path under cwd,
+    // matching tidy fix (`note.txt`, not the absolute temp path).
+    for issue in &mut issues {
+        let as_path = Path::new(&issue.path);
+        if let Ok(rel) = as_path.strip_prefix(&cwd) {
+            issue.path = rel.to_string_lossy().into_owned();
+        }
+    }
+
     Ok(CollectedIssues {
-        issues: file_issues.into_iter().flatten().collect(),
+        issues,
         scanned: file_paths,
         fatal: fatal_slot
             .into_inner()
