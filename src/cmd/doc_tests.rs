@@ -198,6 +198,26 @@ mod basic {
     }
 
     #[test]
+    fn get_json_keeps_the_path_the_user_typed() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("app.json"), r#"{"port":1}"#).unwrap();
+        let mut action = DocAction::Get {
+            file: "app.json".into(),
+            selector: "port".into(),
+        };
+        let (output, code) =
+            read_only_output(&mut action, dir.path(), OutputMode::Json, false).unwrap();
+        assert_eq!(code, exit::SUCCESS);
+        let v: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(v["path"], "app.json");
+        assert_eq!(v["value"], 1);
+        assert!(
+            std::path::Path::new(action.file_path().unwrap()).is_absolute(),
+            "IO path stays resolved"
+        );
+    }
+
+    #[test]
     fn has_json_success_envelope_includes_value() {
         // #1838: structured success is ok envelope.
         let dir = TempDir::new().unwrap();
