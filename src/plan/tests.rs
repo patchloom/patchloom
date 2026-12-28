@@ -1099,6 +1099,60 @@ fn cargo_lock_keeps_windows_sys_0_61_on_flexible_crates() {
     assert_eq!(lock_dep(lock, "tokio", "1.55.0", "windows-sys"), None);
 }
 
+/// FOSSA flags smallvec before 1.16.7 as CVE-2026-158950 (a bincode length
+/// prefix can force a huge allocation). Keep the lock on that release or newer.
+#[test]
+fn cargo_lock_smallvec_is_at_least_1_16_7() {
+    let lock = include_str!("../../Cargo.lock");
+    let versions = package_versions(lock, "smallvec");
+    assert_eq!(versions.len(), 1, "expected one smallvec package");
+    let version = versions[0];
+    assert!(
+        semver_at_least(version, "1.16.7"),
+        "smallvec {version} is before the CVE-2026-158950 fix 1.16.7"
+    );
+}
+
+fn package_versions<'a>(lock: &'a str, package: &str) -> Vec<&'a str> {
+    let name_line = format!("name = \"{package}\"");
+    let mut versions = Vec::new();
+    for block in lock.split("[[package]]") {
+        let mut matched = false;
+        let mut version = None;
+        for raw in block.lines() {
+            let line = raw.trim_end_matches('\r');
+            if line == name_line {
+                matched = true;
+            } else if matched
+                && let Some(rest) = line.strip_prefix("version = \"")
+                && let Some(parsed) = rest.strip_suffix('"')
+            {
+                version = Some(parsed);
+                break;
+            }
+        }
+        if let Some(version) = version {
+            versions.push(version);
+        }
+    }
+    versions
+}
+
+fn semver_at_least(version: &str, floor: &str) -> bool {
+    fn parts(value: &str) -> Option<Vec<u64>> {
+        value.split('.').map(|part| part.parse().ok()).collect()
+    }
+    match (parts(version), parts(floor)) {
+        (Some(mut got), Some(mut need)) => {
+            let width = got.len().max(need.len());
+            got.resize(width, 0);
+            need.resize(width, 0);
+            got >= need
+        }
+        _ => false,
+    }
+}
+
 fn lock_dep<'a>(lock: &'a str, package: &str, version: &str, prefix: &str) -> Option<&'a str> {
     let name_line = format!("name = \"{package}\"");
     let version_line = format!("version = \"{version}\"");
