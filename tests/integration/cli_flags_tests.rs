@@ -76,10 +76,7 @@ fn test_glob_filters_nested_relative_pattern() {
         .arg(dir.path())
         .assert()
         .success()
-        .stdout(predicate::str::contains(format!(
-            "sub{}keep.txt",
-            std::path::MAIN_SEPARATOR
-        )))
+        .stdout(predicate::str::contains("sub/keep.txt"))
         .stdout(predicate::str::contains("other.txt").not());
 }
 
