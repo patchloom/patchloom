@@ -1778,8 +1778,9 @@ pub fn run(args: BatchArgs, global: &GlobalFlags) -> anyhow::Result<u8> {
         std::io::read_to_string(std::io::stdin())?
     } else {
         let input_path = global.resolve_user_path(&args.input)?;
-        // Strict sole-path input (#1894): binary / invalid UTF-8 → Binary / InvalidEncoding.
-        let display = input_path.display().to_string();
+        let cwd = global.resolve_cwd()?;
+        // Name the path the user typed. IO still uses `input_path`.
+        let display = crate::files::agent_json_path(Some(&args.input), &input_path, &cwd);
         // load_text_strict already prefixes "failed to read {display}"; do not
         // re-wrap (same class as #1916 / patch target IO).
         crate::files::load_text_strict(&input_path, &display).map_err(|e| {

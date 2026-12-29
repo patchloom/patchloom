@@ -44,6 +44,48 @@ pub fn relative_display<'a>(path: &'a Path, base: &Path) -> &'a Path {
     path.strip_prefix(base).unwrap_or(path)
 }
 
+/// JSON path. The string the user typed wins. Otherwise the path is
+/// cwd-relative. Separators are always `/`.
+#[cfg(any(feature = "cli", feature = "files"))]
+pub fn agent_json_path(typed: Option<&str>, resolved: &Path, cwd: &Path) -> String {
+    let raw = match typed {
+        Some(typed) if !typed.is_empty() => typed.to_string(),
+        _ => relative_display(resolved, cwd).display().to_string(),
+    };
+    raw.replace('\\', "/")
+}
+
+/// Label inside `failed to read` and `parsing` errors.
+///
+/// Prefer the path the user typed. A resolved-only path is slash-normalized
+/// so Windows errors do not mix `\` into agent JSON.
+pub fn read_error_label(typed: Option<&str>, resolved: &Path) -> String {
+    match typed {
+        Some(typed) if !typed.is_empty() => typed.replace('\\', "/"),
+        _ => resolved.display().to_string().replace('\\', "/"),
+    }
+}
+
+#[cfg(all(test, any(feature = "cli", feature = "files")))]
+mod agent_path_tests {
+    use super::{agent_json_path, read_error_label};
+    use std::path::Path;
+
+    #[test]
+    fn typed_path_wins_and_uses_slashes() {
+        let cwd = Path::new("/work");
+        let resolved = Path::new("/work/src/note.txt");
+        assert_eq!(
+            agent_json_path(Some(r"src\note.txt"), resolved, cwd),
+            "src/note.txt"
+        );
+        assert_eq!(
+            read_error_label(Some(r"missing.json"), Path::new(r"C:\temp\missing.json")),
+            "missing.json"
+        );
+    }
+}
+
 /// Check if a string contains common regex metacharacters that suggest
 /// the user intended a regex pattern but forgot `--regex` (or used `--literal`).
 #[cfg(feature = "cli")]

@@ -119,7 +119,7 @@ pub fn search_file(
         return Ok(Vec::new());
     }
     // Strict sole-path (#1894): binary / invalid UTF-8 → Binary / InvalidEncoding.
-    let source = crate::files::load_text_strict(path, &path.display().to_string())?;
+    let source = crate::files::load_text_strict(path, &crate::files::read_error_label(None, path))?;
     search_query(&source, query_str, lang, max_results)
 }
 

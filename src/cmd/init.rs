@@ -68,16 +68,12 @@ pub fn run(args: InitArgs, global: &GlobalFlags) -> anyhow::Result<u8> {
         Some(existing) => (existing, "append"),
         None => (cwd.join("AGENTS.md"), "create"),
     };
-    let rel_target = target_path
-        .strip_prefix(&cwd)
-        .unwrap_or(&target_path)
-        .display()
-        .to_string();
+    let rel_target = crate::files::agent_json_path(None, &target_path, &cwd);
     report.agent_rules_path = Some(rel_target.clone());
 
     if action == "append" {
         // Check if patchloom rules are already present.
-        match crate::files::load_text_strict(&target_path, &target_path.display().to_string()) {
+        match crate::files::load_text_strict(&target_path, &rel_target) {
             Err(e) => {
                 let kind = crate::fallback::error_kind_str(&e).unwrap_or("invalid_input");
                 let msg = crate::exit::agent_error_message(&e);
@@ -325,8 +321,8 @@ const GITIGNORE_PATCHLOOM_LINE: &str = ".patchloom/";
 fn ensure_gitignore_patchloom(cwd: &Path) -> anyhow::Result<GitignorePatchloom> {
     let path = cwd.join(".gitignore");
     if path.exists() {
-        let content = crate::files::load_text_strict(&path, &path.display().to_string())
-            .with_context(|| format!("reading {}", path.display()))?;
+        let content = crate::files::load_text_strict(&path, ".gitignore")
+            .with_context(|| "reading .gitignore")?;
         if gitignore_already_covers_patchloom(&content) {
             return Ok(GitignorePatchloom::AlreadyPresent);
         }

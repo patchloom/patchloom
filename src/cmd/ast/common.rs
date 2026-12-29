@@ -107,11 +107,7 @@ pub(super) fn setup_multi_file(
 }
 
 pub(crate) fn display_path(path: &Path, cwd: &Path) -> String {
-    // JSON paths stay portable. `list-files` already uses `/` on Windows.
-    crate::files::relative_display(path, cwd)
-        .display()
-        .to_string()
-        .replace('\\', "/")
+    crate::files::agent_json_path(None, path, cwd)
 }
 
 pub(crate) fn resolve_target_paths(

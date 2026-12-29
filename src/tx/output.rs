@@ -220,12 +220,26 @@ pub(crate) struct TxExecResult {
     pub(crate) replace_hint: Option<String>,
     /// Per-path replace match honesty recorded during plan execution (#1674).
     pub(crate) replace_match_meta: HashMap<PathBuf, ReplaceMatchMeta>,
+    /// One row per replace that matched nothing. A later hit on the same
+    /// path must not drop these. `replace_match_meta.refuse_reason` is still
+    /// merged for aggregates.
+    pub(crate) replace_refusals: Vec<ReplaceRefusal>,
     /// Explicit `file.rename` pairs `(from, to)` for hardlink-preserving
     /// commit via `fs::rename` (including rename-then-edit in one plan).
     pub(crate) renames: Vec<(PathBuf, PathBuf)>,
     /// Paths whose pending snapshot is a path-only non-text load. Rollback
     /// must not recreate these as empty regular files (#2502).
     pub(crate) soft_non_text: HashSet<PathBuf>,
+}
+
+/// One replace that did not write, kept even when another replace edits the path.
+#[derive(Debug, Clone)]
+pub(crate) struct ReplaceRefusal {
+    pub path: PathBuf,
+    pub mode: crate::api::MatchMode,
+    pub score: Option<f64>,
+    pub matched_text: Option<String>,
+    pub reason: &'static str,
 }
 
 /// Per-path replace match honesty recorded during plan execution.
@@ -594,6 +608,25 @@ pub(crate) fn build_full_tx_output(
     output.searches = std::mem::take(&mut result.tx_searches);
     output.lints = std::mem::take(&mut result.tx_lints);
     attach_mutations(&mut output, std::mem::take(&mut result.tx_mutations));
+    // Explicit refusals survive a later hit that clears the path's meta reason.
+    for refusal in &result.replace_refusals {
+        let path = crate::files::agent_json_path(None, &refusal.path, cwd);
+        if output
+            .refused
+            .iter()
+            .any(|row| row.path == path && row.reason == refusal.reason)
+        {
+            continue;
+        }
+        output.refused.push(TxRefused {
+            path,
+            match_mode: Some(match_mode_label(refusal.mode).to_string()),
+            match_score: refusal.score,
+            matched_text: refusal.matched_text.clone(),
+            reason: refusal.reason.to_string(),
+        });
+    }
+    output.refused.sort_by(|a, b| a.path.cmp(&b.path));
     // Soft no-match replaces: status=no_matches, exit 3. Agents and MCP hosts
     // branch on `ok` first (#1791); keep ok:false so MCP is_error and body agree
     // with CLI --json replace. Still surface error_kind + replace_hint (#1753).
@@ -1445,6 +1478,7 @@ mod tests {
                 "fuzzy match score 0.900 below min_fuzzy_score 1 for \"proccess\"".into(),
             ),
             replace_match_meta: HashMap::new(),
+            replace_refusals: Vec::new(),
             renames: vec![],
             soft_non_text: HashSet::new(),
         };
@@ -1495,6 +1529,7 @@ mod tests {
             replace_no_matches: true,
             replace_hint: Some("exact old absent; best fuzzy candidate".into()),
             replace_match_meta: meta,
+            replace_refusals: Vec::new(),
             renames: vec![],
             soft_non_text: HashSet::new(),
         };
@@ -1551,6 +1586,7 @@ mod tests {
             replace_no_matches: false,
             replace_hint: Some("exact old absent".into()),
             replace_match_meta: meta,
+            replace_refusals: Vec::new(),
             renames: vec![],
             soft_non_text: HashSet::new(),
         };
@@ -1601,6 +1637,7 @@ mod tests {
             replace_no_matches: false,
             replace_hint: None,
             replace_match_meta: meta,
+            replace_refusals: Vec::new(),
             renames: vec![],
             soft_non_text: HashSet::new(),
         };
@@ -1658,6 +1695,7 @@ mod tests {
             replace_no_matches: false,
             replace_hint: Some("no matches for 'missing' in f.txt".into()),
             replace_match_meta: meta,
+            replace_refusals: Vec::new(),
             renames: vec![],
             soft_non_text: HashSet::new(),
         };
@@ -1708,11 +1746,61 @@ mod tests {
             replace_no_matches: false,
             replace_hint: Some("no matches for 'missing' in note.txt".into()),
             replace_match_meta: meta,
+            replace_refusals: Vec::new(),
             renames: vec![],
             soft_non_text: HashSet::new(),
         };
         let out = build_full_tx_output("success", &mut result, cwd);
         assert_eq!(out.files_changed, 1);
+        assert_eq!(out.refused.len(), 1, "{out:?}");
+        assert_eq!(out.refused[0].path, "note.txt");
+        assert_eq!(out.refused[0].reason, "no_matches");
+    }
+
+    /// A cleared path-meta reason must not drop a refusal that was recorded
+    /// on the append-only list.
+    #[test]
+    fn refusal_list_survives_when_path_meta_reason_is_cleared() {
+        use std::collections::HashMap;
+        let cwd = Path::new("/project");
+        let path = PathBuf::from("/project/note.txt");
+        let mut meta = HashMap::new();
+        meta.insert(
+            path.clone(),
+            ReplaceMatchMeta {
+                mode: crate::api::MatchMode::Exact,
+                score: None,
+                match_count: 1,
+                matched_text: None,
+                refuse_reason: None,
+            },
+        );
+        let mut existed = HashSet::new();
+        existed.insert(path.clone());
+        let mut result = TxExecResult {
+            changes: vec![(path.clone(), "hello\n".into(), "hi\n".into())],
+            deletions: HashSet::new(),
+            existed_before: existed,
+            pending: HashMap::new(),
+            tx_reads: vec![],
+            tx_searches: vec![],
+            tx_lints: vec![],
+            tx_mutations: vec![],
+            no_effective_changes: false,
+            replace_no_matches: false,
+            replace_hint: None,
+            replace_match_meta: meta,
+            replace_refusals: vec![ReplaceRefusal {
+                path,
+                mode: crate::api::MatchMode::Exact,
+                score: None,
+                matched_text: None,
+                reason: "no_matches",
+            }],
+            renames: vec![],
+            soft_non_text: HashSet::new(),
+        };
+        let out = build_full_tx_output("success", &mut result, cwd);
         assert_eq!(out.refused.len(), 1, "{out:?}");
         assert_eq!(out.refused[0].path, "note.txt");
         assert_eq!(out.refused[0].reason, "no_matches");

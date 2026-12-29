@@ -744,6 +744,7 @@ fn readonly_dir_blocks_writes(dir: &std::path::Path) -> bool {
     }
 }
 
+mod agent_contract_tests;
 mod agent_rules_tests;
 mod ast_tests;
 mod batch_tests;

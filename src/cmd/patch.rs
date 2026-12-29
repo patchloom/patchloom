@@ -150,7 +150,7 @@ fn read_diff_input(
                     ));
                 }
             };
-            let display = full.display().to_string();
+            let display = crate::files::read_error_label(Some(path), &full);
             // Strict sole-path for the patch file itself (#1896).
             crate::files::load_text_strict(&full, &display).map_err(|e| {
                 if crate::exit::is_binary(&e) {

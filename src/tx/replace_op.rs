@@ -68,7 +68,25 @@ fn record_replace_match_with_reason(
     matched_text: Option<String>,
     refuse_reason: Option<&'static str>,
 ) {
-    use crate::tx::output::ReplaceMatchMeta;
+    use crate::tx::output::{ReplaceMatchMeta, ReplaceRefusal};
+    if let Some(reason) = refuse_reason {
+        // One op can record a specific refusal (fuzzy floor, absent exact old)
+        // and then a generic `no_matches`. Keep the specific row.
+        let already = tx.replace_refusals.iter().any(|r| r.path == path);
+        if !(reason == "no_matches" && already) {
+            if reason != "no_matches" {
+                tx.replace_refusals
+                    .retain(|r| !(r.path == path && r.reason == "no_matches"));
+            }
+            tx.replace_refusals.push(ReplaceRefusal {
+                path: path.to_path_buf(),
+                mode,
+                score,
+                matched_text: matched_text.clone(),
+                reason,
+            });
+        }
+    }
     let entry = tx.replace_match_meta.entry(path.to_path_buf());
     match entry {
         std::collections::hash_map::Entry::Vacant(e) => {
@@ -2386,5 +2404,7 @@ mod tests {
         let meta = tx.replace_match_meta.get(&path).expect("merged meta");
         assert_eq!(meta.match_count, 1);
         assert_eq!(meta.refuse_reason, Some("no_matches"), "{meta:?}");
+        assert_eq!(tx.replace_refusals.len(), 1);
+        assert_eq!(tx.replace_refusals[0].reason, "no_matches");
     }
 }

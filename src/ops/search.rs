@@ -203,10 +203,14 @@ fn forward_buffer_has_hit(matcher: &Matcher, content: &str) -> bool {
 
 fn search_display_path(path: &std::path::Path, cwd: &std::path::Path) -> Arc<str> {
     #[cfg(any(feature = "cli", feature = "files"))]
-    let display = crate::files::relative_display(path, cwd);
+    {
+        Arc::from(crate::files::agent_json_path(None, path, cwd))
+    }
     #[cfg(not(any(feature = "cli", feature = "files")))]
-    let display = path.strip_prefix(cwd).unwrap_or(path);
-    Arc::from(display.to_string_lossy().replace('\\', "/").as_str())
+    {
+        let display = path.strip_prefix(cwd).unwrap_or(path);
+        Arc::from(display.to_string_lossy().replace('\\', "/").as_str())
+    }
 }
 
 fn finish_file_result(

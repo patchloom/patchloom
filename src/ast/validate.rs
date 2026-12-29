@@ -71,7 +71,10 @@ fn timeout_result(detail: String, lang: Language) -> ValidationResult {
 /// Timed-out parse recorded as an invalid file (walks must not drop it).
 fn timeout_validation(path: &Path, lang: Language) -> ValidationResult {
     timeout_result(
-        format!("parse deadline exceeded for {}", path.display()),
+        format!(
+            "parse deadline exceeded for {}",
+            crate::files::read_error_label(None, path)
+        ),
         lang,
     )
 }
@@ -90,16 +93,17 @@ pub fn validate_file(path: &Path, lang_hint: Option<Language>) -> anyhow::Result
         }));
     }
     // Strict sole-path (#1894): binary / invalid UTF-8 → Binary / InvalidEncoding.
-    let source = crate::files::load_text_strict(path, &path.display().to_string())?;
+    let label = crate::files::read_error_label(None, path);
+    let source = crate::files::load_text_strict(path, &label)?;
     match try_parse_source(&source, lang) {
         Ok((tree, _)) => Ok(validation_from_tree(&tree, &source, lang)),
         Err(ParseFailure::DeadlineExceeded) => {
             Err(anyhow::Error::new(crate::exit::ParseTimeoutError {
-                msg: format!("parse deadline exceeded for {}", path.display()),
+                msg: format!("parse deadline exceeded for {label}"),
             }))
         }
         Err(ParseFailure::NoGrammar) => Err(anyhow::Error::new(crate::exit::ParseErrorError {
-            msg: format!("failed to parse {}", path.display()),
+            msg: format!("failed to parse {label}"),
         })),
     }
 }
