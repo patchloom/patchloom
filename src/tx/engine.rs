@@ -336,6 +336,7 @@ pub fn execute_precomputed(
         replace_no_matches: false,
         replace_hint: None,
         replace_match_meta: HashMap::new(),
+        replace_refusals: Vec::new(),
         renames: Vec::new(),
         soft_non_text: HashSet::new(),
     };

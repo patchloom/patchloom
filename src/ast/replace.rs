@@ -366,7 +366,7 @@ pub fn replace_in_symbol_file(
 ) -> anyhow::Result<Option<ScopedReplaceResult>> {
     let lang = lang_hint.unwrap_or_else(|| Language::from_path(path));
     // Strict sole-path (#1894): binary / invalid UTF-8 → Binary / InvalidEncoding.
-    let source = crate::files::load_text_strict(path, &path.display().to_string())?;
+    let source = crate::files::load_text_strict(path, &crate::files::read_error_label(None, path))?;
     replace_in_symbol(&source, symbol_name, from, to, regex, lang)
 }
 
