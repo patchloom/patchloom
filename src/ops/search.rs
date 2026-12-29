@@ -206,7 +206,7 @@ fn search_display_path(path: &std::path::Path, cwd: &std::path::Path) -> Arc<str
     let display = crate::files::relative_display(path, cwd);
     #[cfg(not(any(feature = "cli", feature = "files")))]
     let display = path.strip_prefix(cwd).unwrap_or(path);
-    Arc::from(display.to_string_lossy().as_ref())
+    Arc::from(display.to_string_lossy().replace('\\', "/").as_str())
 }
 
 fn finish_file_result(
