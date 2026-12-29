@@ -11,6 +11,21 @@ present (applied to the GitHub Release body by the host job). Versioned
 sections below are managed by release-please.
 
 
+## [0.41.1](https://github.com/patchloom/patchloom/compare/patchloom-v0.41.0...patchloom-v0.41.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* bump smallvec to 1.16.7 ([#2875](https://github.com/patchloom/patchloom/issues/2875)) ([afab7a4](https://github.com/patchloom/patchloom/commit/afab7a4d29ce1b3fa29c76c2d07d23dc350a2487))
+* honor .gitignore before git init ([#2879](https://github.com/patchloom/patchloom/issues/2879)) ([d18f9b1](https://github.com/patchloom/patchloom/commit/d18f9b1631f5ab8409e220db26886b0fc6e3afe5))
+* keep ast and search JSON paths portable ([#2880](https://github.com/patchloom/patchloom/issues/2880)) ([0e67006](https://github.com/patchloom/patchloom/commit/0e67006262cdc7886fdc92f5ec0bd45be5584460))
+* keep typed paths in doc, read, and tidy JSON ([#2877](https://github.com/patchloom/patchloom/issues/2877)) ([b264734](https://github.com/patchloom/patchloom/commit/b264734a4aca794a8555942b7afe00e675bffa81))
+* list a same-file batch miss in refused ([#2882](https://github.com/patchloom/patchloom/issues/2882)) ([614d1a5](https://github.com/patchloom/patchloom/commit/614d1a531fdb9fe5ae29c3382075690929bb6671))
+* name the typed path in doc parse errors ([#2878](https://github.com/patchloom/patchloom/issues/2878)) ([77110f6](https://github.com/patchloom/patchloom/commit/77110f608530a27af85dcd08a27104bbb3d7e2e3))
+* name the typed path in explain errors ([#2881](https://github.com/patchloom/patchloom/issues/2881)) ([7d3622a](https://github.com/patchloom/patchloom/commit/7d3622ab1f3499f4e9c16265237e24cfd67a3fce))
+* name the typed path when a tx plan is missing ([#2883](https://github.com/patchloom/patchloom/issues/2883)) ([eedc11e](https://github.com/patchloom/patchloom/commit/eedc11ee5d749f15fab440218e63f06c418cf737))
+* share agent paths and keep every replace miss ([#2884](https://github.com/patchloom/patchloom/issues/2884)) ([0ba346d](https://github.com/patchloom/patchloom/commit/0ba346df04fdc7dca6e5738e01fdb246fdbd9dbe))
+
 ## [0.41.0](https://github.com/patchloom/patchloom/compare/patchloom-v0.40.2...patchloom-v0.41.0) (2026-12-23)
 
 
