@@ -198,6 +198,21 @@ mod basic {
     }
 
     #[test]
+    fn get_parse_error_names_the_typed_path() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("broken.json"), b"{\"name\":\n").unwrap();
+        let mut action = DocAction::Get {
+            file: "broken.json".into(),
+            selector: "name".into(),
+        };
+        let err = read_only_output(&mut action, dir.path(), OutputMode::Json, false).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("parsing broken.json"), "{msg}");
+        let abs = dir.path().to_string_lossy();
+        assert!(!msg.contains(abs.as_ref()), "{msg}");
+    }
+
+    #[test]
     fn get_json_keeps_the_path_the_user_typed() {
         let dir = TempDir::new().unwrap();
         fs::write(dir.path().join("app.json"), r#"{"port":1}"#).unwrap();

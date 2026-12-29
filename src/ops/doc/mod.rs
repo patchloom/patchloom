@@ -1361,8 +1361,15 @@ pub fn parse_doc_for_query(
 /// [`parse_doc_for_query`]. Write paths keep [`parse_doc`].
 pub fn load_for_query(path: &Path) -> anyhow::Result<serde_json::Value> {
     let display = path.to_string_lossy();
-    let content = crate::files::load_text_strict(path, &display)?;
-    let format = detect_format(&display)?;
+    load_for_query_display(path, display.as_ref())
+}
+
+/// Same as [`load_for_query`], but parse errors name `display` (the path the
+/// user typed) instead of the resolved IO path.
+pub fn load_for_query_display(path: &Path, display: &str) -> anyhow::Result<serde_json::Value> {
+    let content = crate::files::load_text_strict(path, display)?;
+    let io_name = path.to_string_lossy();
+    let format = detect_format(display).or_else(|_| detect_format(io_name.as_ref()))?;
     parse_doc_for_query(&content, &format).with_context(|| format!("parsing {display}"))
 }
 
