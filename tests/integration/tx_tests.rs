@@ -12818,6 +12818,35 @@ fn test_tx_json_includes_applied_field() {
     assert_eq!(fs::read_to_string(&file).unwrap(), "yo\n");
 }
 
+/// A missing plan names the path the user typed, not the resolved directory.
+#[test]
+fn test_tx_missing_plan_names_the_typed_path() {
+    let dir = TempDir::new().unwrap();
+    let output = Command::cargo_bin("patchloom")
+        .unwrap()
+        .args(["--json", "--cwd"])
+        .arg(dir.path())
+        .args(["tx", "missing.json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["error_kind"], "not_found", "{json}");
+    let err = json["error"].as_str().unwrap_or("");
+    assert!(err.contains("failed to read missing.json"), "{err}");
+    let abs = dir.path().to_string_lossy().replace('\\', "/");
+    assert!(
+        !err.replace('\\', "/").contains(&abs),
+        "must not use the resolved directory: {err}"
+    );
+}
+
 /// Unreadable plan file must surface one "failed to read" prefix (#1918).
 #[cfg(unix)]
 #[test]

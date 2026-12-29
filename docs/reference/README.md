@@ -346,7 +346,7 @@ These are the main entry points. If you are deciding between commands, start her
 
 - **What it does:** Runs multiple operations atomically, then optional format and validate steps.
 - **Use when:** Editing 3 or more files in one task. Batches N operations into 1 tool call, eliminating agent round-trips. Also provides atomicity, rollback, and format/validate lifecycle. For AI agents, this is the primary speed advantage: one call instead of N.
-- **Failure behavior:** A failed `..` resolve on doc, read, markdown, replace, search, or tidy uses the same `error_kind` as file create, delete, and rename for that OS error (`not_found` when the resolve itself is not found).
+- **Failure behavior:** A missing plan file names the path you typed (`failed to read missing.json`), not the resolved directory. A failed `..` resolve on doc, read, markdown, replace, search, or tidy uses the same `error_kind` as file create, delete, and rename for that OS error (`not_found` when the resolve itself is not found).
 - **JSON status:** Preview (default), `--diff`, and `--check` with pending changes report `status: "changes_detected"` and exit `2`. Applied success reports `status: "success"` and exit `0`. Do not treat `ok: true` alone as "applied."
 - **Prefer instead:** Use standalone commands when one direct operation is enough.
 - **Related:** [examples](https://github.com/patchloom/patchloom/tree/main/examples), `tx` fields, `tx` operations
