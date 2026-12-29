@@ -1349,6 +1349,21 @@ mod tests {
     }
 
     #[test]
+    fn json_nested_path_uses_forward_slashes() {
+        let dir = TempDir::new().unwrap();
+        let nested = dir.path().join("src");
+        fs::create_dir(&nested).unwrap();
+        fs::write(nested.join("sample.rs"), "fn outer() {}\n").unwrap();
+        let args = make_args("fn", vec![".".into()]);
+        let global = GlobalFlags::with_cwd_and_json(dir.path());
+        let results = collect_matches(&args, &global).unwrap();
+        let output = format_results(results, &args, &global, None, None).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&output).expect("valid JSON");
+        let path = v["matches"][0]["path"].as_str().unwrap();
+        assert_eq!(path, "src/sample.rs", "{path}");
+    }
+
+    #[test]
     fn json_output_values() {
         let dir = make_test_dir();
         let args = make_args("Hello", vec![dir.path().to_string_lossy().into_owned()]);

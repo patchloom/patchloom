@@ -107,9 +107,11 @@ pub(super) fn setup_multi_file(
 }
 
 pub(crate) fn display_path(path: &Path, cwd: &Path) -> String {
+    // JSON paths stay portable. `list-files` already uses `/` on Windows.
     crate::files::relative_display(path, cwd)
         .display()
         .to_string()
+        .replace('\\', "/")
 }
 
 pub(crate) fn resolve_target_paths(
@@ -296,6 +298,17 @@ pub(crate) fn symbol_to_json(sym: &SymbolDef, path: &str) -> serde_json::Value {
 mod tests {
     use super::*;
     use crate::ast::symbols::SymbolKind;
+
+    #[test]
+    fn display_path_uses_forward_slashes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let nested = dir.path().join("src");
+        std::fs::create_dir(&nested).unwrap();
+        let file = nested.join("sample.rs");
+        std::fs::write(&file, "fn a() {}\n").unwrap();
+        let shown = display_path(&file, dir.path());
+        assert_eq!(shown, "src/sample.rs", "{shown}");
+    }
 
     #[test]
     fn parse_kind_filter_works() {

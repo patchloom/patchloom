@@ -559,8 +559,11 @@ pub fn parse_kind_filter(kind_arg: &Option<String>) -> anyhow::Result<Vec<Symbol
     }
 }
 
-/// Filter symbols by kind (includes nested children, e.g. methods under impl/class).
-/// Returns all top-level symbols if filter is empty.
+/// Filter symbols by kind.
+///
+/// A matched symbol keeps its children, so a nested function is not also a
+/// second row. When the parent does not match, matching children are still
+/// returned (methods under an impl). An empty filter returns the top level.
 pub fn filter_symbols<'a>(
     symbols: &'a [SymbolDef],
     kind_filter: &[SymbolKind],
@@ -581,8 +584,7 @@ fn filter_symbols_recursive<'a>(
     for s in symbols {
         if kind_filter.contains(&s.kind) {
             out.push(s);
-        }
-        if !s.children.is_empty() {
+        } else if !s.children.is_empty() {
             filter_symbols_recursive(&s.children, kind_filter, out);
         }
     }

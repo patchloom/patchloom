@@ -406,6 +406,21 @@ impl Foo {
 }
 
 #[test]
+fn filter_symbols_keeps_a_nested_function_on_its_parent() {
+    let source = "fn outer() {\n    fn inner() {}\n}\n";
+    let symbols = extract_symbols(source, Language::Rust);
+    let fns = filter_symbols(&symbols, &[SymbolKind::Function]);
+    let names: Vec<&str> = fns.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["outer"],
+        "a nested fn must not be listed again beside its parent, got {names:?}"
+    );
+    assert_eq!(fns[0].children.len(), 1, "{:?}", fns[0].children);
+    assert_eq!(fns[0].children[0].name, "inner");
+}
+
+#[test]
 fn unknown_language_returns_empty() {
     assert!(extract_symbols("anything", Language::Unknown).is_empty());
 }
