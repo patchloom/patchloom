@@ -1068,7 +1068,7 @@ fn cargo_lock_does_not_pull_archived_unsafe_libyaml() {
 }
 
 /// errno, quinn-udp, rustix, rustls-platform-verifier, tempfile, and
-/// winapi-util each accept both windows-sys 0.52 and 0.61. Tokio 1.55
+/// winapi-util each accept both windows-sys 0.52 and 0.61. Tokio 1.55.1
 /// depends on windows-link, so `cargo update -p tokio` points those six at
 /// 0.52.0, the copy ring already uses. The lock keeps them on 0.61.2.
 #[test]
@@ -1093,10 +1093,10 @@ fn cargo_lock_keeps_windows_sys_0_61_on_flexible_crates() {
         Some("windows-sys 0.52.0")
     );
     assert_eq!(
-        lock_dep(lock, "tokio", "1.55.0", "windows-link"),
+        lock_dep(lock, "tokio", "1.55.1", "windows-link"),
         Some("windows-link 0.101.0")
     );
-    assert_eq!(lock_dep(lock, "tokio", "1.55.0", "windows-sys"), None);
+    assert_eq!(lock_dep(lock, "tokio", "1.55.1", "windows-sys"), None);
 }
 
 /// FOSSA flags smallvec before 1.16.7 as CVE-2026-158950 (a bincode length
