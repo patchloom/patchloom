@@ -98,7 +98,7 @@ fn collect_ast_source_files(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
         // Match CLI/library walks: never enter .git / .patchloom (even with
         // hidden=false so other dotfiles can still be considered).
         let mut builder = WalkBuilder::new(dir);
-        crate::files::apply_platform_ignore_case(&mut builder);
+        crate::files::apply_platform_ignore_case(&mut builder, &[dir]);
         let walker = builder
             .follow_links(false)
             .standard_filters(true)
