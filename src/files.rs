@@ -583,11 +583,12 @@ pub(crate) fn collect_file_paths_opts_with_list(
         }
     }
 
-    let first = resolve(&effective[0]);
-    let mut builder = WalkBuilder::new(&first);
-    apply_platform_ignore_case(&mut builder);
-    for p in &effective[1..] {
-        builder.add(resolve(p));
+    let walk_roots: Vec<PathBuf> = effective.iter().map(|p| resolve(p)).collect();
+    let mut builder = WalkBuilder::new(&walk_roots[0]);
+    let root_refs: Vec<&Path> = walk_roots.iter().map(PathBuf::as_path).collect();
+    apply_platform_ignore_case(&mut builder, &root_refs);
+    for path in &walk_roots[1..] {
+        builder.add(path);
     }
     if include_hidden {
         builder.hidden(false);
@@ -677,8 +678,9 @@ pub(crate) fn collect_file_paths_opts_with_list(
             (Some(a), None) => Some(a),
             (None, None) => None,
         };
-        let mut dest_builder = WalkBuilder::new(resolve("."));
-        apply_platform_ignore_case(&mut dest_builder);
+        let dot_root = resolve(".");
+        let mut dest_builder = WalkBuilder::new(&dot_root);
+        apply_platform_ignore_case(&mut dest_builder, &[dot_root.as_path()]);
         if include_hidden {
             dest_builder.hidden(false);
         }
@@ -888,11 +890,39 @@ fn compile_dest_glob(pattern: &str) -> anyhow::Result<Glob> {
         .map_err(|e| invalid_glob_error(pattern, e))
 }
 
+/// True when `start` or a parent has a `.git` file or directory.
+///
+/// Worktrees store a `.git` file, so this checks existence rather than
+/// `is_dir`.
+#[cfg(any(feature = "cli", feature = "files"))]
+pub(crate) fn path_is_inside_git_checkout(start: &Path) -> bool {
+    let mut current = if start.is_dir() {
+        Some(start)
+    } else {
+        start.parent()
+    };
+    while let Some(dir) = current {
+        if dir.join(".git").exists() {
+            return true;
+        }
+        current = dir.parent();
+    }
+    false
+}
+
 /// Git on Windows defaults `core.ignorecase=true`. Honor that so
 /// `.gitignore` `*.log` also drops `app.LOG` (R121 live red).
+///
+/// The ignore crate skips `.gitignore` until it sees `.git`. When none of
+/// `roots` is inside a checkout, disable that requirement so a folder
+/// honors `.gitignore` before `git init`. `require_git(false)` also reads
+/// `.gitignore` from above a nested `.git`, so a checkout keeps the default.
 #[cfg(any(feature = "cli", feature = "files"))]
-pub(crate) fn apply_platform_ignore_case(builder: &mut WalkBuilder) {
+pub(crate) fn apply_platform_ignore_case(builder: &mut WalkBuilder, roots: &[&Path]) {
     builder.ignore_case_insensitive(cfg!(windows));
+    if !roots.is_empty() && roots.iter().all(|root| !path_is_inside_git_checkout(root)) {
+        builder.require_git(false);
+    }
 }
 
 #[cfg(feature = "cli")]
@@ -1407,7 +1437,7 @@ pub fn collect_file_paths_with_ignores(
     include_hidden: bool,
 ) -> anyhow::Result<Vec<PathBuf>> {
     let mut builder = WalkBuilder::new(root);
-    apply_platform_ignore_case(&mut builder);
+    apply_platform_ignore_case(&mut builder, &[root]);
     if include_hidden {
         builder.hidden(false);
     }
@@ -3177,6 +3207,45 @@ mod explicit_exclude_tests {
 mod gitignore_case_tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn gitignore_applies_without_a_git_directory() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join(".gitignore"), "secret.txt\n").unwrap();
+        fs::write(dir.path().join("secret.txt"), "nope\n").unwrap();
+        fs::write(dir.path().join("note.txt"), "hello\n").unwrap();
+        let paths = collect_file_paths_with_ignores(dir.path(), &[], &[], false).unwrap();
+        let names: Vec<String> = paths
+            .iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+        assert!(names.iter().any(|n| n == "note.txt"), "{names:?}");
+        assert!(
+            !names.iter().any(|n| n == "secret.txt"),
+            "gitignore must hide secret.txt without a .git directory: {names:?}"
+        );
+    }
+
+    #[test]
+    fn parent_gitignore_above_a_checkout_stays_unapplied() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join(".gitignore"), "secret.txt\n").unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        fs::create_dir(repo.join(".git")).unwrap();
+        fs::write(repo.join("secret.txt"), "keep\n").unwrap();
+        fs::write(repo.join("note.txt"), "hello\n").unwrap();
+        let paths = collect_file_paths_with_ignores(&repo, &[], &[], false).unwrap();
+        let names: Vec<String> = paths
+            .iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+        assert!(names.iter().any(|n| n == "note.txt"), "{names:?}");
+        assert!(
+            names.iter().any(|n| n == "secret.txt"),
+            "a .gitignore above .git must not hide files inside the checkout: {names:?}"
+        );
+    }
 
     #[test]
     fn gitignore_star_log_skips_uppercase_ext_only_on_windows() {
