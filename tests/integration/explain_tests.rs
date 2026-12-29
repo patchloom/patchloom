@@ -281,7 +281,48 @@ fn test_explain_missing_plan_is_not_found_with_os_detail() {
             || err.contains("not exist"),
         "OS detail missing: {json}"
     );
+    assert!(
+        err.contains("nope.json"),
+        "error must name the typed plan path: {err}"
+    );
+    let abs = dir.path().to_string_lossy().replace('\\', "/");
+    let err_slash = err.replace('\\', "/");
+    assert!(
+        !err_slash.contains(abs.as_str()),
+        "error must not use the resolved directory: {err}"
+    );
     let _ = missing; // path intentionally absent
+}
+
+#[test]
+fn test_explain_parse_error_names_the_typed_path() {
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("bad.json"),
+        "{\"version\":1,\"operations\":[\n",
+    )
+    .unwrap();
+
+    let output = Command::cargo_bin("patchloom")
+        .unwrap()
+        .args(["--json", "--cwd"])
+        .arg(dir.path())
+        .args(["explain", "bad.json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(4));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["error_kind"], "parse_error", "{json}");
+    let err = json["error"].as_str().unwrap_or("");
+    assert!(
+        err.contains("parsing bad.json"),
+        "parse error must name the typed plan: {err}"
+    );
+    let abs = dir.path().to_string_lossy().replace('\\', "/");
+    assert!(
+        !err.replace('\\', "/").contains(abs.as_str()),
+        "parse error must not use the resolved directory: {err}"
+    );
 }
 
 #[test]
