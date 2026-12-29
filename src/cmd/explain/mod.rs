@@ -75,7 +75,7 @@ pub fn run(args: ExplainArgs, global: &GlobalFlags) -> anyhow::Result<u8> {
         };
         let full = global.resolve_user_path(p)?;
         // Strict sole-path plan load (#1894).
-        let content = match crate::files::load_text_strict(&full, &full.display().to_string()) {
+        let content = match crate::files::load_text_strict(&full, p) {
             Ok(c) => c,
             // load_text_strict already names the path + OS detail; do not
             // prefix "cannot read {path}:" again (double-wrap / missing OS
@@ -103,11 +103,13 @@ pub fn run(args: ExplainArgs, global: &GlobalFlags) -> anyhow::Result<u8> {
         match prepare_explain_plan(&input, path.as_deref(), args.format.as_deref(), &cwd) {
             Ok(v) => v,
             Err(e) => {
+                let label = path.as_deref().unwrap_or("stdin");
+                let msg = format!("parsing {label}: {e}");
                 if let Some((kind, code)) = crate::exit::classify_typed_error(&e) {
-                    global.emit_error_json_kind(Some(kind), &e.to_string())?;
+                    global.emit_error_json_kind(Some(kind), &msg)?;
                     return Ok(code);
                 }
-                global.emit_error_json_kind(Some("parse_error"), &e.to_string())?;
+                global.emit_error_json_kind(Some("parse_error"), &msg)?;
                 return Ok(exit::PARSE_ERROR);
             }
         };
