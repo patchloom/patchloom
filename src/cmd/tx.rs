@@ -395,7 +395,8 @@ pub fn run(args: TxArgs, global: &GlobalFlags) -> anyhow::Result<u8> {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("internal error: plan path missing"))?;
         // Strict sole-path plan load (#1894): binary / invalid UTF-8 → Binary / InvalidEncoding.
-        let display = plan_path.display().to_string();
+        // Name the path the user typed. The resolved path is only for IO.
+        let display = args.plan.clone();
         // load_text_strict already prefixes "failed to read {display}"; do not
         // re-wrap (same class as #1916).
         crate::files::load_text_strict(plan_path, &display).map_err(|e| {
