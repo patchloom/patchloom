@@ -712,13 +712,20 @@ pub(crate) fn execute_with_mode(
     action: &DocAction,
     output_mode: OutputMode,
 ) -> anyhow::Result<(String, u8)> {
-    execute_with_mode_inner(action, output_mode, false)
+    execute_with_mode_inner(action, output_mode, false, None)
+}
+
+/// JSON `path` for a read. `display_file` is the path the user typed.
+/// `file` is the resolved IO path after [`DocAction::resolve_files`].
+fn query_json_path<'a>(display_file: Option<&'a str>, file: &'a str) -> &'a str {
+    display_file.unwrap_or(file)
 }
 
 fn execute_with_mode_inner(
     action: &DocAction,
     output_mode: OutputMode,
     quiet: bool,
+    display_file: Option<&str>,
 ) -> anyhow::Result<(String, u8)> {
     match action {
         DocAction::Get { file, selector } | DocAction::Select { file, selector } => {
@@ -738,7 +745,12 @@ fn execute_with_mode_inner(
                         serde_json::Value::Array(vals)
                     };
                     Ok((
-                        format_query_success(value, output_mode, file, Some(selector.as_ref()))?,
+                        format_query_success(
+                            value,
+                            output_mode,
+                            query_json_path(display_file, file),
+                            Some(selector.as_ref()),
+                        )?,
                         exit::SUCCESS,
                     ))
                 }
@@ -755,7 +767,7 @@ fn execute_with_mode_inner(
                 format_query_success(
                     serde_json::Value::Bool(found),
                     output_mode,
-                    file,
+                    query_json_path(display_file, file),
                     Some(selector.as_ref()),
                 )?,
                 exit::SUCCESS,
@@ -775,7 +787,7 @@ fn execute_with_mode_inner(
                                 keys.into_iter().map(serde_json::Value::String).collect(),
                             ),
                             output_mode,
-                            file,
+                            query_json_path(display_file, file),
                             Some(selector.as_ref()),
                         )?,
                     };
@@ -794,7 +806,7 @@ fn execute_with_mode_inner(
                     format_query_success(
                         serde_json::json!(len),
                         output_mode,
-                        file,
+                        query_json_path(display_file, file),
                         Some(selector.as_ref()),
                     )?,
                     exit::SUCCESS,
@@ -824,7 +836,7 @@ fn execute_with_mode_inner(
                         format_query_success(
                             serde_json::Value::Object(obj),
                             output_mode,
-                            file,
+                            query_json_path(display_file, file),
                             None,
                         )?,
                         exit::SUCCESS,
@@ -927,6 +939,18 @@ fn execute_with_mode_inner(
             anyhow::bail!("write operations require the run() entry point")
         }
     }
+}
+
+/// Resolve the read for IO, and keep the typed path in JSON `path`.
+fn read_only_output(
+    action: &mut DocAction,
+    cwd: &std::path::Path,
+    output_mode: OutputMode,
+    quiet: bool,
+) -> anyhow::Result<(String, u8)> {
+    let display_file = action.file_path().map(str::to_string);
+    action.resolve_files(cwd)?;
+    execute_with_mode_inner(action, output_mode, quiet, display_file.as_deref())
 }
 
 // ---------------------------------------------------------------------------
@@ -1092,8 +1116,6 @@ pub fn run(mut args: DocArgs, global: &GlobalFlags) -> anyhow::Result<u8> {
             }
         }
     }
-    args.action.resolve_files(&cwd)?;
-
     let output_mode = if global.json {
         OutputMode::Json
     } else if global.jsonl {
@@ -1102,7 +1124,7 @@ pub fn run(mut args: DocArgs, global: &GlobalFlags) -> anyhow::Result<u8> {
         OutputMode::Text
     };
 
-    let (output, code) = execute_with_mode_inner(&args.action, output_mode, global.quiet)?;
+    let (output, code) = read_only_output(&mut args.action, &cwd, output_mode, global.quiet)?;
     if !output.is_empty() && (global.json || global.jsonl || !global.quiet) {
         let newline = !output.ends_with('\n');
         crate::json_emit::write_stdout_ignore_epipe(output.as_bytes(), newline)?;

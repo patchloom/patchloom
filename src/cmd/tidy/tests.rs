@@ -8,6 +8,25 @@ use crate::exit;
 use tempfile::TempDir;
 
 #[test]
+fn check_issue_path_stays_the_typed_name() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("note.txt"), b"alpha \r\nbeta").unwrap();
+    let global = GlobalFlags {
+        cwd: Some(tmp.path().to_string_lossy().into_owned()),
+        ..GlobalFlags::default()
+    };
+    let issues = collect_issues(&["note.txt".to_string()], &global).unwrap();
+    assert!(
+        issues.iter().any(|issue| issue.path == "note.txt"),
+        "{issues:?}"
+    );
+    assert!(
+        issues.iter().all(|issue| !issue.path.contains(':')),
+        "{issues:?}"
+    );
+}
+
+#[test]
 fn detects_missing_final_newline() {
     let tmp = TempDir::new().unwrap();
     let file = tmp.path().join("no_newline.txt");
