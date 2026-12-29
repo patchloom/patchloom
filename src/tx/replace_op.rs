@@ -70,13 +70,22 @@ fn record_replace_match_with_reason(
 ) {
     use crate::tx::output::{ReplaceMatchMeta, ReplaceRefusal};
     if let Some(reason) = refuse_reason {
-        tx.replace_refusals.push(ReplaceRefusal {
-            path: path.to_path_buf(),
-            mode,
-            score,
-            matched_text: matched_text.clone(),
-            reason,
-        });
+        // One op can record a specific refusal (fuzzy floor, absent exact old)
+        // and then a generic `no_matches`. Keep the specific row.
+        let already = tx.replace_refusals.iter().any(|r| r.path == path);
+        if !(reason == "no_matches" && already) {
+            if reason != "no_matches" {
+                tx.replace_refusals
+                    .retain(|r| !(r.path == path && r.reason == "no_matches"));
+            }
+            tx.replace_refusals.push(ReplaceRefusal {
+                path: path.to_path_buf(),
+                mode,
+                score,
+                matched_text: matched_text.clone(),
+                reason,
+            });
+        }
     }
     let entry = tx.replace_match_meta.entry(path.to_path_buf());
     match entry {
