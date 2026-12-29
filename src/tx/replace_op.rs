@@ -98,19 +98,16 @@ fn record_replace_match_with_reason(
             // Widest span (Unicode chars), same as content_edits (#2007 / #1981).
             let merged_text =
                 crate::api::prefer_widest_matched_text(prev.matched_text, matched_text);
-            // Keep first refuse reason when both soft-refuse the path.
+            // Keep a soft miss even when another replace on this path wrote.
+            // Clearing the reason hid a second `replace` that matched nothing
+            // (batch: one hit and one miss in the same file looked fully applied).
             let merged_reason = prev.refuse_reason.or(refuse_reason);
             e.insert(ReplaceMatchMeta {
                 mode: merged,
                 score: merged_score,
                 match_count: prev.match_count.saturating_add(match_count),
                 matched_text: merged_text,
-                // Successful write clears soft-refuse reason.
-                refuse_reason: if prev.match_count.saturating_add(match_count) > 0 {
-                    None
-                } else {
-                    merged_reason
-                },
+                refuse_reason: merged_reason,
             });
         }
     }
@@ -2375,5 +2372,19 @@ mod tests {
             Some("second"),
             "shorter third span must not displace widest"
         );
+    }
+
+    #[test]
+    fn same_path_soft_miss_survives_a_successful_replace() {
+        use crate::api::MatchMode;
+        let dir = TempDir::new().unwrap();
+        let mut f = TxStateFixture::new();
+        let mut tx = f.state(dir.path());
+        let path = dir.path().join("note.txt");
+        record_replace_match(&mut tx, &path, MatchMode::Exact, None, 1, None);
+        record_soft_no_match(&mut tx, &path);
+        let meta = tx.replace_match_meta.get(&path).expect("merged meta");
+        assert_eq!(meta.match_count, 1);
+        assert_eq!(meta.refuse_reason, Some("no_matches"), "{meta:?}");
     }
 }

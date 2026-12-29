@@ -492,11 +492,13 @@ pub(crate) fn build_tx_output_with_meta(
     // do not treat overall ok as "every replace applied".
     let mut refused = Vec::new();
     for (path, m) in replace_match_meta {
-        if change_paths.contains(path.as_path()) || deletions.contains(path) {
+        // A path can be both written and refused: one replace hit, another
+        // replace of a different needle missed. Drop only pure writes.
+        let wrote = change_paths.contains(path.as_path()) || deletions.contains(path);
+        if wrote && m.refuse_reason.is_none() {
             continue;
         }
-        // Only surface zero-match soft skips (writes already listed in changes).
-        if m.match_count != 0 {
+        if m.match_count != 0 && m.refuse_reason.is_none() {
             continue;
         }
         // Fuzzy/anchored candidates carry matched_text; exact soft no-match
@@ -1671,6 +1673,49 @@ mod tests {
         assert_eq!(out.refused[0].reason, "no_matches");
         assert_eq!(out.refused[0].match_mode.as_deref(), Some("exact"));
         assert!(out.refused[0].matched_text.is_none());
+    }
+
+    /// A hit and a miss on the same path must still list refused[].
+    /// The successful write used to clear the soft-miss reason.
+    #[test]
+    fn build_full_tx_output_same_path_hit_and_miss_lists_refused() {
+        use std::collections::HashMap;
+        let cwd = Path::new("/project");
+        let path = PathBuf::from("/project/note.txt");
+        let mut meta = HashMap::new();
+        meta.insert(
+            path.clone(),
+            ReplaceMatchMeta {
+                mode: crate::api::MatchMode::Exact,
+                score: None,
+                match_count: 1,
+                matched_text: None,
+                refuse_reason: Some("no_matches"),
+            },
+        );
+        let mut existed = HashSet::new();
+        existed.insert(path.clone());
+        let mut result = TxExecResult {
+            changes: vec![(path, "hello\n".into(), "hi\n".into())],
+            deletions: HashSet::new(),
+            existed_before: existed,
+            pending: HashMap::new(),
+            tx_reads: vec![],
+            tx_searches: vec![],
+            tx_lints: vec![],
+            tx_mutations: vec![],
+            no_effective_changes: false,
+            replace_no_matches: false,
+            replace_hint: Some("no matches for 'missing' in note.txt".into()),
+            replace_match_meta: meta,
+            renames: vec![],
+            soft_non_text: HashSet::new(),
+        };
+        let out = build_full_tx_output("success", &mut result, cwd);
+        assert_eq!(out.files_changed, 1);
+        assert_eq!(out.refused.len(), 1, "{out:?}");
+        assert_eq!(out.refused[0].path, "note.txt");
+        assert_eq!(out.refused[0].reason, "no_matches");
     }
 
     /// Hosts may deserialize older plan/tx JSON that never had match honesty

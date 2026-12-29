@@ -270,6 +270,43 @@ fn test_batch_replace_if_exists_missing_path_soft_skips_sibling() {
     );
 }
 
+/// A second replace that misses in the same file must show up in refused[].
+/// The hit still applies. Success used to hide the miss because the path changed.
+#[test]
+fn test_batch_same_file_miss_is_refused() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("note.txt"), "hello world\nalpha beta\n").unwrap();
+
+    let output = Command::cargo_bin("patchloom")
+        .unwrap()
+        .arg("--json")
+        .arg("--cwd")
+        .arg(dir.path())
+        .args(["batch", "--apply"])
+        .write_stdin("replace note.txt hello hi\nreplace note.txt missing nope\n")
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["ok"], true, "{json}");
+    assert_eq!(json["files_changed"], 1, "{json}");
+    let refused = json["refused"].as_array().expect("refused array");
+    assert_eq!(refused.len(), 1, "{json}");
+    assert_eq!(refused[0]["path"], "note.txt");
+    assert_eq!(refused[0]["reason"], "no_matches");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("note.txt")).unwrap(),
+        "hi world\nalpha beta\n"
+    );
+}
+
 /// #2231: batch `doc.set` / `file.delete` honor `--if-exists` like replace.
 #[test]
 fn test_batch_doc_set_and_delete_if_exists_missing_soft_skips() {
