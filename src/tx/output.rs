@@ -1441,10 +1441,16 @@ mod tests {
     #[test]
     fn tx_output_serde_round_trip() {
         let out = ok_output("success");
-        let json = serde_json::to_string(&out).unwrap();
-        let parsed: TxOutput = serde_json::from_str(&json).unwrap();
+        assert!(out.applied, "success fixture must set applied");
+        let json = serde_json::to_string(&out).expect("serialize TxOutput");
+        assert!(
+            json.contains("\"applied\":true"),
+            "applied must be on the wire, not only the default: {json}"
+        );
+        let parsed: TxOutput = serde_json::from_str(&json).expect("deserialize TxOutput");
         assert_eq!(parsed.ok, out.ok);
         assert_eq!(parsed.status, out.status);
+        assert_eq!(parsed.applied, out.applied);
     }
 
     #[test]
