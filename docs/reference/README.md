@@ -1549,6 +1549,7 @@ The operations below are the building blocks inside `operations`.
 | Nested monorepo backup listing | `backup::list_sessions_under` + `ListSessionsOptions` (#1688) |
 | Ancestor backup root discovery | `backup::find_backup_roots(path)` walks parents for `.patchloom/backups` (#1934) |
 | File op structured kinds | `file_create` / `file_delete` / `file_rename` / `file_append`: dest-exists without force → `AlreadyExists` (#1947); missing path → `NotFound`; dir/empty path → `InvalidInput`; append/prepend on binary → `Binary` / invalid UTF-8 → `InvalidEncoding` (#1963); **path-only** `file_rename` / `file_delete` succeed on binary and invalid UTF-8 with byte backup (#2031); force create overwrites non-text prior (#1962); PathGuard → `GuardRejected` (#1935) |
+| Byte span replace | `file_replace_bytes` (#2890), same Apply path as `file_create_bytes`, `file_append_bytes`, and `file_prepend_bytes`. A NUL or non-UTF-8 file is not `Binary` or `InvalidEncoding`. Zero matches is `NoMatch` and does not write. `unique: true` with more than one match is `Ambiguous` and does not write. An identical replacement does not write. `unique: false` replaces every non-overlapping match. `word_boundary` and `command_position` stay on `replace_text`. |
 | AST signature rewrite kinds | `ast_rewrite_signature`: missing fn → `NoMatch`; binary → `Binary` (#1963); guard → `GuardRejected` (#1936) |
 | In-memory multi-op with real diff headers | `apply_content_edits_with_label` (#1665) |
 | Surgical undo one path | `backup::restore_path_from_session(root, ts, path)` (#1660) |

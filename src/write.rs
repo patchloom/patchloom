@@ -1130,8 +1130,8 @@ pub(crate) fn atomic_write_utf16(
 /// Write `content` without text policy.
 ///
 /// Same symlink resolution and hardlink-preserving commit as [`atomic_write`].
-/// Byte create, append, and prepend use this so a non-UTF-8 payload is not
-/// rejected as text before the commit (#2790).
+/// Byte create, append, prepend, and literal replace use this so a non-UTF-8
+/// file is not rejected as text before the commit (#2790, #2890).
 pub(crate) fn atomic_write_bytes(path: &Path, content: &[u8]) -> anyhow::Result<()> {
     // Collapse `..` with the same symlink walk as PathGuard before any
     // exists/create. The original spelling is not a safe open path.

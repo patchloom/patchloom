@@ -1,7 +1,10 @@
 //! File-level operations (create, delete, rename, append, prepend) for the library API.
 //!
+//! size-waiver: text file ops and the byte Apply door stay one module (policy #1408, #2890).
+//!
 //! Standard file operations delegate to the tx engine via `execute_as_edit_result`.
-//! All operations, including prepend, route through the tx engine.
+//! Byte edits are `ByteFileEdit`: they read and commit bytes, so a NUL or
+//! non-UTF-8 file is not an encoding error.
 
 use std::path::Path;
 
@@ -12,7 +15,7 @@ use anyhow::bail;
 use crate::containment::PathGuard;
 use crate::plan::Operation;
 
-use super::{ApplyMode, EditResult};
+use super::{ApplyMode, EditResult, MatchMode};
 
 /// Absolutize for engine handoff; map IO errors to OperationFailed.
 #[cfg(any(feature = "cli", feature = "files"))]
@@ -628,7 +631,7 @@ pub fn file_create_bytes(
     mode: ApplyMode,
     guard: Option<&PathGuard>,
 ) -> anyhow::Result<EditResult> {
-    file_write_bytes(path, content, force, mode, guard, "create")
+    file_write_bytes(path, ByteFileEdit::Create { content, force }, mode, guard)
 }
 
 /// Append raw bytes to an existing file.
@@ -642,7 +645,7 @@ pub fn file_append_bytes(
     mode: ApplyMode,
     guard: Option<&PathGuard>,
 ) -> anyhow::Result<EditResult> {
-    file_write_bytes(path, content, false, mode, guard, "append")
+    file_write_bytes(path, ByteFileEdit::Append { content }, mode, guard)
 }
 
 /// Prepend raw bytes to an existing file.
@@ -655,19 +658,97 @@ pub fn file_prepend_bytes(
     mode: ApplyMode,
     guard: Option<&PathGuard>,
 ) -> anyhow::Result<EditResult> {
-    file_write_bytes(path, content, false, mode, guard, "prepend")
+    file_write_bytes(path, ByteFileEdit::Prepend { content }, mode, guard)
+}
+
+/// Replace a literal byte span in an existing file.
+///
+/// The file is not decoded. A NUL or a non-UTF-8 byte is not an encoding
+/// error (#2890). Matches are non-overlapping. `unique` refuses more than
+/// one match. Zero matches is [`crate::exit::NoMatchError`] and does not
+/// write. An identical replacement does not write and does not create a
+/// backup. `word_boundary` and `command_position` stay on [`super::replace_text`].
+pub fn file_replace_bytes(
+    path: &Path,
+    from: &[u8],
+    to: &[u8],
+    unique: bool,
+    mode: ApplyMode,
+    guard: Option<&PathGuard>,
+) -> anyhow::Result<EditResult> {
+    file_write_bytes(
+        path,
+        ByteFileEdit::ReplaceLiteral { from, to, unique },
+        mode,
+        guard,
+    )
+}
+
+/// Byte edits that do not decode the file.
+///
+/// A new variant fails [`file_write_bytes`] until it has an arm, and needs a
+/// `byte_file_edit_*_on_nul_restores_and_keeps_hardlink` test.
+#[derive(Clone, Copy)]
+enum ByteFileEdit<'a> {
+    Create {
+        content: &'a [u8],
+        force: bool,
+    },
+    Append {
+        content: &'a [u8],
+    },
+    Prepend {
+        content: &'a [u8],
+    },
+    ReplaceLiteral {
+        from: &'a [u8],
+        to: &'a [u8],
+        unique: bool,
+    },
+}
+
+impl<'a> ByteFileEdit<'a> {
+    fn action(self) -> &'static str {
+        match self {
+            Self::Create { .. } => "create",
+            Self::Append { .. } => "append",
+            Self::Prepend { .. } => "prepend",
+            Self::ReplaceLiteral { .. } => "replace",
+        }
+    }
+
+    fn glue_payload(self) -> Option<&'a [u8]> {
+        match self {
+            Self::Create { content, .. } | Self::Append { content } | Self::Prepend { content } => {
+                Some(content)
+            }
+            Self::ReplaceLiteral { .. } => None,
+        }
+    }
 }
 
 fn file_write_bytes(
     path: &Path,
-    content: &[u8],
-    force: bool,
+    edit: ByteFileEdit<'_>,
     mode: ApplyMode,
     guard: Option<&PathGuard>,
-    action: &'static str,
 ) -> anyhow::Result<EditResult> {
-    let is_create = action == "create";
-    if let Ok(text) = std::str::from_utf8(content) {
+    if let ByteFileEdit::ReplaceLiteral { from, .. } = edit
+        && from.is_empty()
+    {
+        return Err(anyhow::Error::new(crate::exit::InvalidInputError {
+            msg: "empty search pattern".into(),
+        }));
+    }
+    let action = edit.action();
+    let is_create = matches!(edit, ByteFileEdit::Create { .. });
+    let force = match edit {
+        ByteFileEdit::Create { force, .. } => force,
+        _ => false,
+    };
+    if let Some(content) = edit.glue_payload()
+        && let Ok(text) = std::str::from_utf8(content)
+    {
         crate::ops::file::reject_whitespace_only_payload(text, action)?;
     }
     crate::ops::file::ensure_not_windows_ads_path(path, &path.to_string_lossy())?;
@@ -712,7 +793,9 @@ fn file_write_bytes(
                 msg: format!("target is not a file: {display}"),
             }));
         }
-        if content.is_empty() {
+        if let Some(content) = edit.glue_payload()
+            && content.is_empty()
+        {
             let original = crate::files::read_existing_bytes(abs, &display)?;
             return Ok(super::build_edit_result(
                 &display,
@@ -734,15 +817,37 @@ fn file_write_bytes(
     } else {
         crate::files::read_existing_bytes(abs, &display)?
     };
-    let mut new_bytes = Vec::with_capacity(original.len() + content.len());
-    if is_create {
-        new_bytes.extend_from_slice(content);
-    } else if action == "append" {
-        new_bytes.extend_from_slice(&original);
-        new_bytes.extend_from_slice(content);
-    } else {
-        new_bytes.extend_from_slice(content);
-        new_bytes.extend_from_slice(&original);
+    let (new_bytes, match_count) = match edit {
+        ByteFileEdit::Create { content, .. } => (content.to_vec(), 0),
+        ByteFileEdit::Append { content } => {
+            let mut out = Vec::with_capacity(original.len() + content.len());
+            out.extend_from_slice(&original);
+            out.extend_from_slice(content);
+            (out, 0)
+        }
+        ByteFileEdit::Prepend { content } => {
+            let mut out = Vec::with_capacity(original.len() + content.len());
+            out.extend_from_slice(content);
+            out.extend_from_slice(&original);
+            (out, 0)
+        }
+        ByteFileEdit::ReplaceLiteral { from, to, unique } => {
+            splice_literal(&original, from, to, unique)?
+        }
+    };
+    if matches!(edit, ByteFileEdit::ReplaceLiteral { .. }) && new_bytes == original {
+        let mut result = super::build_edit_result(
+            &display,
+            String::from_utf8_lossy(&original).into_owned(),
+            String::from_utf8_lossy(&new_bytes).into_owned(),
+            false,
+            action,
+            None,
+        );
+        result.match_count = match_count;
+        result.match_mode = Some(MatchMode::Exact);
+        result.changed = false;
+        return Ok(result);
     }
 
     let backup_root = super::library_project_root(path, guard);
@@ -783,7 +888,78 @@ fn file_write_bytes(
     );
     result.changed = original != new_bytes;
     result.backup_session = backup_session;
+    if matches!(edit, ByteFileEdit::ReplaceLiteral { .. }) {
+        result.match_count = match_count;
+        result.match_mode = Some(MatchMode::Exact);
+    }
     Ok(result)
+}
+
+fn splice_literal(
+    haystack: &[u8],
+    from: &[u8],
+    to: &[u8],
+    unique: bool,
+) -> anyhow::Result<(Vec<u8>, usize)> {
+    if from.is_empty() {
+        return Err(anyhow::Error::new(crate::exit::InvalidInputError {
+            msg: "empty search pattern".into(),
+        }));
+    }
+    let count = count_nonoverlapping(haystack, from);
+    if count == 0 {
+        return Err(anyhow::Error::new(crate::exit::NoMatchError {
+            msg: format!("no matches for {}", needle_label(from)),
+        }));
+    }
+    if unique && count > 1 {
+        return Err(anyhow::Error::new(crate::exit::AmbiguousError {
+            msg: format!(
+                "ambiguous match: pattern {} matches {count} times; pass unique: false to file_replace_bytes to replace every match",
+                needle_label(from)
+            ),
+        }));
+    }
+    let mut out = Vec::with_capacity(haystack.len() + count * to.len().saturating_sub(from.len()));
+    let mut index = 0;
+    while index < haystack.len() {
+        if index + from.len() <= haystack.len() && &haystack[index..index + from.len()] == from {
+            out.extend_from_slice(to);
+            index += from.len();
+        } else {
+            out.push(haystack[index]);
+            index += 1;
+        }
+    }
+    Ok((out, count))
+}
+
+fn count_nonoverlapping(haystack: &[u8], needle: &[u8]) -> usize {
+    let mut count = 0;
+    let mut index = 0;
+    while index + needle.len() <= haystack.len() {
+        if &haystack[index..index + needle.len()] == needle {
+            count += 1;
+            index += needle.len();
+        } else {
+            index += 1;
+        }
+    }
+    count
+}
+
+fn needle_label(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => format!("{:?}", crate::fallback::truncate_str(text, 60)),
+        Err(_) => {
+            let shown = if bytes.len() > 60 {
+                &bytes[..60]
+            } else {
+                bytes
+            };
+            format!("{shown:?}")
+        }
+    }
 }
 
 fn record_missing_parents(backup: &mut crate::backup::BackupSession, path: &Path) {
