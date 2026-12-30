@@ -11,6 +11,13 @@ present (applied to the GitHub Release body by the host job). Versioned
 sections below are managed by release-please.
 
 
+## [0.42.0](https://github.com/patchloom/patchloom/compare/patchloom-v0.41.1...patchloom-v0.42.0) (2026-12-30)
+
+
+### Features
+
+* replace a literal span in a non-UTF-8 file ([#2891](https://github.com/patchloom/patchloom/issues/2891)) ([d4d98b4](https://github.com/patchloom/patchloom/commit/d4d98b4d88b6ff70c9db851cb6a9b6aac710bc53)), refs [#2890](https://github.com/patchloom/patchloom/issues/2890)
+
 ## [0.41.1](https://github.com/patchloom/patchloom/compare/patchloom-v0.41.0...patchloom-v0.41.1) (2026-12-29)
 
 
