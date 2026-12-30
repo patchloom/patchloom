@@ -226,12 +226,16 @@ pass "library public *_or_timeout deadline peels parse_timeout (#2444/#2445/#244
 # --- #2790 / #2791 / #2792: byte file ops, external backup store, entry hash ---
 run_lib_filter file_create_bytes_force_nul_restores_and_keeps_hardlink
 run_lib_filter file_append_bytes_invalid_utf8_appends
+run_lib_filter byte_file_edit_
+run_lib_filter file_replace_bytes_
 run_lib_filter backup_store_outside_project_apply_skips_patchloom
 run_lib_filter sha256_hex_for_delete_rename
 run_lib_filter_ast_files file_create_bytes_force_nul_restores_and_keeps_hardlink
 run_lib_filter_ast_files file_append_bytes_invalid_utf8_appends
+run_lib_filter_ast_files byte_file_edit_
+run_lib_filter_ast_files file_replace_bytes_
 run_lib_filter_ast_files backup_store_outside_project_apply_skips_patchloom
 run_lib_filter_ast_files sha256_hex_for_delete_rename
-pass "library byte writes, external backup store, and delete/rename hash (#2790/#2791/#2792)"
+pass "library byte writes, external backup store, and delete/rename hash (#2790/#2791/#2792/#2890)"
 
 echo "embedder-smoke: all checks passed"

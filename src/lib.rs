@@ -127,8 +127,10 @@
 //! write so hosts can call `restore_path_from_session` without re-listing
 //! backups (#1686). `backup::with_backup_store` keeps that session outside the
 //! project (#2791). The store is visible to Apply on every thread while the
-//! guard is alive. `file_create_bytes`, `file_append_bytes`, and
-//! `file_prepend_bytes` write payloads that are not UTF-8 (#2790).
+//! guard is alive. `file_create_bytes`, `file_append_bytes`,
+//! `file_prepend_bytes`, and `file_replace_bytes` edit payloads that are not
+//! UTF-8 (#2790, #2890). `file_replace_bytes` is a literal span.
+//! `word_boundary` and `command_position` stay on `replace_text`.
 //! `sha256_hex_for_delete_rename` is the digest delete and rename compare
 //! (#2792). Nested monorepos: `backup::list_sessions_under` walks
 //! descendant `.patchloom/backups` roots (#1688). Ancestor discovery:

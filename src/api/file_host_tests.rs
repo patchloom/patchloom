@@ -1,6 +1,8 @@
 use std::path::{Component, Path, PathBuf};
 
-use super::{file_append_bytes, file_create_bytes, file_delete};
+use super::{
+    file_append_bytes, file_create_bytes, file_delete, file_prepend_bytes, file_replace_bytes,
+};
 use crate::api::ApplyMode;
 use crate::containment::{AbsolutePathPolicy, PathGuard};
 
@@ -389,6 +391,283 @@ fn restore_mode(path: &Path) {
     {
         let _ = path;
     }
+}
+
+fn guard_for(dir: &Path) -> PathGuard {
+    PathGuard::builder(dir.to_path_buf())
+        .allow_temp_directory()
+        .build()
+        .unwrap()
+}
+
+fn same_inode(left: &Path, right: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let left_meta = std::fs::metadata(left).unwrap();
+        let right_meta = std::fs::metadata(right).unwrap();
+        left_meta.nlink() >= 2
+            && left_meta.ino() == right_meta.ino()
+            && left_meta.dev() == right_meta.dev()
+    }
+    #[cfg(windows)]
+    {
+        let links = |path: &Path| {
+            std::fs::File::open(path)
+                .and_then(winapi_util::file::information)
+                .map(|info| info.number_of_links())
+                .unwrap_or(1)
+        };
+        links(left) >= 2
+            && links(right) >= 2
+            && std::fs::read(left).unwrap() == std::fs::read(right).unwrap()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (left, right);
+        true
+    }
+}
+
+fn linked_nul_file(dir: &Path) -> (PathBuf, PathBuf) {
+    let file = dir.join("blob.bin");
+    let link = dir.join("blob-link.bin");
+    std::fs::write(&file, b"aa\0bb").unwrap();
+    std::fs::hard_link(&file, &link).unwrap();
+    (file, link)
+}
+
+fn assert_byte_edit_restores(
+    dir: &Path,
+    file: &Path,
+    link: &Path,
+    expected: &[u8],
+    applied: bool,
+    session: &str,
+) {
+    assert!(applied);
+    assert_eq!(std::fs::read(file).unwrap(), expected);
+    assert_eq!(std::fs::read(link).unwrap(), expected);
+    assert!(
+        same_inode(file, link),
+        "hardlink sibling must keep the same inode"
+    );
+    crate::backup::restore_session(dir, session).unwrap();
+    assert_eq!(std::fs::read(file).unwrap(), b"aa\0bb");
+    assert_eq!(std::fs::read(link).unwrap(), b"aa\0bb");
+}
+
+/// Every `ByteFileEdit` arm has to be named here. A new variant does not
+/// compile until this match grows an arm.
+#[test]
+fn byte_file_edit_match_names_every_variant() {
+    let edits = [
+        super::ByteFileEdit::Create {
+            content: b"cc\0bb",
+            force: true,
+        },
+        super::ByteFileEdit::Append { content: b"cc" },
+        super::ByteFileEdit::Prepend { content: b"cc" },
+        super::ByteFileEdit::ReplaceLiteral {
+            from: b"aa",
+            to: b"cc",
+            unique: true,
+        },
+    ];
+    let names: Vec<_> = edits
+        .iter()
+        .map(|edit| match edit {
+            super::ByteFileEdit::Create { .. } => "create",
+            super::ByteFileEdit::Append { .. } => "append",
+            super::ByteFileEdit::Prepend { .. } => "prepend",
+            super::ByteFileEdit::ReplaceLiteral { .. } => "replace",
+        })
+        .collect();
+    assert_eq!(names, ["create", "append", "prepend", "replace"]);
+}
+
+#[test]
+fn byte_file_edit_create_on_nul_restores_and_keeps_hardlink() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (file, link) = linked_nul_file(dir.path());
+    let guard = guard_for(dir.path());
+    let result = file_create_bytes(&file, b"cc\0bb", true, ApplyMode::Apply, Some(&guard)).unwrap();
+    let session = result.backup_session.expect("backup session");
+    assert_byte_edit_restores(
+        dir.path(),
+        &file,
+        &link,
+        b"cc\0bb",
+        result.applied,
+        &session,
+    );
+}
+
+#[test]
+fn byte_file_edit_append_on_nul_restores_and_keeps_hardlink() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (file, link) = linked_nul_file(dir.path());
+    let guard = guard_for(dir.path());
+    let result = file_append_bytes(&file, b"cc", ApplyMode::Apply, Some(&guard)).unwrap();
+    let session = result.backup_session.expect("backup session");
+    assert_byte_edit_restores(
+        dir.path(),
+        &file,
+        &link,
+        b"aa\0bbcc",
+        result.applied,
+        &session,
+    );
+}
+
+#[test]
+fn byte_file_edit_prepend_on_nul_restores_and_keeps_hardlink() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (file, link) = linked_nul_file(dir.path());
+    let guard = guard_for(dir.path());
+    let result = file_prepend_bytes(&file, b"cc", ApplyMode::Apply, Some(&guard)).unwrap();
+    let session = result.backup_session.expect("backup session");
+    assert_byte_edit_restores(
+        dir.path(),
+        &file,
+        &link,
+        b"ccaa\0bb",
+        result.applied,
+        &session,
+    );
+}
+
+#[test]
+fn byte_file_edit_replace_literal_on_nul_restores_and_keeps_hardlink() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (file, link) = linked_nul_file(dir.path());
+    let guard = guard_for(dir.path());
+    let result =
+        file_replace_bytes(&file, b"aa", b"cc", true, ApplyMode::Apply, Some(&guard)).unwrap();
+    assert_eq!(result.match_count, 1, "{result:?}");
+    let session = result.backup_session.expect("backup session");
+    assert_byte_edit_restores(
+        dir.path(),
+        &file,
+        &link,
+        b"cc\0bb",
+        result.applied,
+        &session,
+    );
+}
+
+#[test]
+fn file_replace_bytes_unique_two_matches_is_ambiguous() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("blob.bin");
+    std::fs::write(&file, b"aa\0aa").unwrap();
+    let err = file_replace_bytes(&file, b"aa", b"cc", true, ApplyMode::Apply, None).unwrap_err();
+    assert!(crate::fallback::is_ambiguous(&err), "{err}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"aa\0aa");
+    assert!(!dir.path().join(".patchloom").exists());
+}
+
+#[test]
+fn file_replace_bytes_unique_false_replaces_every_match() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("blob.bin");
+    std::fs::write(&file, b"aa\0aa").unwrap();
+    let result = file_replace_bytes(&file, b"aa", b"cc", false, ApplyMode::Apply, None).unwrap();
+    assert!(result.applied, "{result:?}");
+    assert_eq!(result.match_count, 2);
+    assert_eq!(std::fs::read(&file).unwrap(), b"cc\0cc");
+}
+
+#[test]
+fn file_replace_bytes_miss_is_no_match() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("blob.bin");
+    std::fs::write(&file, b"aa\0bb").unwrap();
+    let err = file_replace_bytes(&file, b"zz", b"cc", true, ApplyMode::Apply, None).unwrap_err();
+    assert!(crate::fallback::is_no_match(&err), "{err}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"aa\0bb");
+    assert!(!dir.path().join(".patchloom").exists());
+}
+
+#[test]
+fn file_replace_bytes_identical_does_not_write() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("blob.bin");
+    std::fs::write(&file, b"aa\0bb").unwrap();
+    let result = file_replace_bytes(&file, b"aa", b"aa", true, ApplyMode::Apply, None).unwrap();
+    assert!(!result.applied, "{result:?}");
+    assert!(!result.changed, "{result:?}");
+    assert!(result.backup_session.is_none(), "{result:?}");
+    assert_eq!(result.match_count, 1);
+    assert_eq!(std::fs::read(&file).unwrap(), b"aa\0bb");
+    assert!(!dir.path().join(".patchloom").exists());
+}
+
+#[test]
+fn file_replace_bytes_empty_needle_is_invalid_input() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("blob.bin");
+    std::fs::write(&file, b"aa\0bb").unwrap();
+    let err = file_replace_bytes(&file, b"", b"cc", true, ApplyMode::Apply, None).unwrap_err();
+    assert!(crate::fallback::is_invalid_input(&err), "{err}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"aa\0bb");
+}
+
+#[test]
+fn file_replace_bytes_preview_does_not_write() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("blob.bin");
+    std::fs::write(&file, b"aa\0bb").unwrap();
+    let result = file_replace_bytes(&file, b"aa", b"cc", true, ApplyMode::Preview, None).unwrap();
+    assert!(!result.applied, "{result:?}");
+    assert!(result.changed, "{result:?}");
+    assert!(result.backup_session.is_none(), "{result:?}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"aa\0bb");
+    assert!(!dir.path().join(".patchloom").exists());
+}
+
+#[test]
+fn file_replace_bytes_invalid_utf8_replaces_span() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("blob.bin");
+    std::fs::write(&file, b"aa\xffbb").unwrap();
+    let result = file_replace_bytes(&file, b"aa", b"cc", true, ApplyMode::Apply, None).unwrap();
+    assert!(result.applied, "{result:?}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"cc\xffbb");
+}
+
+#[test]
+fn file_replace_bytes_missing_is_not_found() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("missing.bin");
+    let err = file_replace_bytes(&file, b"aa", b"cc", true, ApplyMode::Apply, None).unwrap_err();
+    assert!(crate::fallback::is_not_found(&err), "{err}");
+}
+
+#[test]
+fn file_replace_bytes_outside_guard_is_guard_rejected() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let outside = dir
+        .path()
+        .parent()
+        .unwrap()
+        .join(format!("patchloom-bytes-escape-{}", std::process::id()));
+    let guard = PathGuard::new(
+        dir.path().to_path_buf(),
+        crate::containment::AbsolutePathPolicy::AllowIfContained,
+    )
+    .unwrap();
+    let err = file_replace_bytes(&outside, b"aa", b"cc", true, ApplyMode::Apply, Some(&guard))
+        .unwrap_err();
+    assert!(crate::fallback::is_guard_rejected(&err), "{err}");
+    assert!(!outside.exists());
+}
+
+#[test]
+fn file_replace_bytes_nonoverlapping_leaves_the_tail() {
+    let (out, count) = super::splice_literal(b"aaa", b"aa", b"b", true).unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(out, b"ba");
 }
 
 fn hold_exclusive(path: &Path) -> Option<std::fs::File> {
