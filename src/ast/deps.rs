@@ -1,4 +1,8 @@
 //! Dependency/import analysis using tree-sitter.
+//!
+//! size-waiver: accepted single-domain bulk (policy #1408). Multi-language
+//! import extraction, including PHP use clauses; tests co-located; do not
+//! split for LOC alone.
 
 use std::path::Path;
 
