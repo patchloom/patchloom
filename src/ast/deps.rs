@@ -651,6 +651,17 @@ import java.io.File;
     }
 
     #[test]
+    fn php_imports() {
+        let source = r#"<?php
+use Foo\Bar;
+echo "please use this string";
+"#;
+        let imports = extract_imports(source, Language::Php);
+        assert_eq!(imports.len(), 1);
+        assert_eq!(imports[0].path, "Foo\\Bar");
+    }
+
+    #[test]
     fn c_includes() {
         let source = "#include <stdio.h>\n#include \"myheader.h\"\n";
         let imports = extract_imports(source, Language::C);
