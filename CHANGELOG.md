@@ -11,6 +11,13 @@ present (applied to the GitHub Release body by the host job). Versioned
 sections below are managed by release-please.
 
 
+## [0.42.1](https://github.com/patchloom/patchloom/compare/patchloom-v0.42.0...patchloom-v0.42.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* record each PHP use clause as its own import ([#2896](https://github.com/patchloom/patchloom/issues/2896)) ([77678eb](https://github.com/patchloom/patchloom/commit/77678eb896acae2fa164c722d535f23c65c917b6))
+
 ## [0.42.0](https://github.com/patchloom/patchloom/compare/patchloom-v0.41.1...patchloom-v0.42.0) (2026-12-30)
 
 
