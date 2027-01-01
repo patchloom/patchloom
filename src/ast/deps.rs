@@ -817,6 +817,14 @@ echo "please use this string";
     }
 
     #[test]
+    fn php_imports_group_alias() {
+        let source = "<?php\nuse Foo\\{Bar as B, Baz};\n";
+        let imports = extract_imports(source, Language::Php);
+        let paths: Vec<&str> = imports.iter().map(|i| i.path.as_str()).collect();
+        assert_eq!(paths, vec!["Foo\\Bar", "Foo\\Baz"]);
+    }
+
+    #[test]
     fn c_includes() {
         let source = "#include <stdio.h>\n#include \"myheader.h\"\n";
         let imports = extract_imports(source, Language::C);
