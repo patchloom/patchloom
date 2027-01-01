@@ -5,7 +5,12 @@
 all-features = true
 
 [advisories]
-ignore = []
+ignore = [
+    # chrono 0.4.45. No safe upgrade.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained, no fixed version, pulled in by rmcp and schemars" },
+    # pin-utils 0.1.0. No safe upgrade.
+    { id = "RUSTSEC-2026-0441", reason = "unmaintained, no fixed version, pulled in by nix 0.26.4 and expectrl (dev-only)" },
+]
 
 [licenses]
 allow = [

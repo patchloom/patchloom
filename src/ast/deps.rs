@@ -1,4 +1,8 @@
 //! Dependency/import analysis using tree-sitter.
+//!
+//! size-waiver: accepted single-domain bulk (policy #1408). Multi-language
+//! import extraction, including PHP use clauses; tests co-located; do not
+//! split for LOC alone.
 
 use std::path::Path;
 
@@ -412,14 +416,7 @@ fn collect_ruby_imports(node: tree_sitter_lib::Node, source: &str, imports: &mut
 
 fn collect_php_imports(node: tree_sitter_lib::Node, source: &str, imports: &mut Vec<Import>) {
     if node.kind() == "namespace_use_declaration" {
-        if let Ok(text) = node.utf8_text(source.as_bytes()) {
-            let path = extract_path_from_text(text, &["use "], &[';']);
-            imports.push(Import {
-                path,
-                line: node.start_position().row + 1,
-                raw: text.trim().to_string(),
-            });
-        }
+        push_php_use_declaration(node, source, imports);
         return;
     }
 
@@ -432,6 +429,136 @@ fn collect_php_imports(node: tree_sitter_lib::Node, source: &str, imports: &mut 
             }
         }
     }
+}
+
+fn push_php_use_declaration(node: tree_sitter_lib::Node, source: &str, imports: &mut Vec<Import>) {
+    let Ok(text) = node.utf8_text(source.as_bytes()) else {
+        return;
+    };
+    let raw = text.trim().to_string();
+    let prefix = php_use_prefix(node, source);
+    let mut clauses = Vec::new();
+    collect_php_use_clauses(node, source, &prefix, &mut clauses);
+    if clauses.is_empty() {
+        imports.push(Import {
+            path: normalize_php_import_path(&extract_path_from_text(&raw, &["use "], &[';'])),
+            line: node.start_position().row + 1,
+            raw,
+        });
+        return;
+    }
+    for (path, line) in clauses {
+        imports.push(Import {
+            path,
+            line,
+            raw: raw.clone(),
+        });
+    }
+}
+
+fn php_use_prefix(node: tree_sitter_lib::Node, source: &str) -> String {
+    let mut cursor = node.walk();
+    if !cursor.goto_first_child() {
+        return String::new();
+    }
+    loop {
+        let child = cursor.node();
+        if child.kind() == "namespace_name"
+            && let Ok(text) = child.utf8_text(source.as_bytes())
+        {
+            return normalize_php_import_path(text);
+        }
+        if !cursor.goto_next_sibling() {
+            break;
+        }
+    }
+    String::new()
+}
+
+fn collect_php_use_clauses(
+    node: tree_sitter_lib::Node,
+    source: &str,
+    prefix: &str,
+    out: &mut Vec<(String, usize)>,
+) {
+    let mut cursor = node.walk();
+    if !cursor.goto_first_child() {
+        return;
+    }
+    loop {
+        let child = cursor.node();
+        match child.kind() {
+            "namespace_use_clause" => {
+                if let Some(path) = php_clause_path(child, source, prefix) {
+                    out.push((path, child.start_position().row + 1));
+                }
+            }
+            "namespace_use_group" => collect_php_use_clauses(child, source, prefix, out),
+            _ => {}
+        }
+        if !cursor.goto_next_sibling() {
+            break;
+        }
+    }
+}
+
+fn php_clause_path(clause: tree_sitter_lib::Node, source: &str, prefix: &str) -> Option<String> {
+    let name = normalize_php_import_path(php_clause_name(clause, source)?);
+    Some(join_php_import_path(prefix, &name))
+}
+
+fn php_clause_name<'a>(clause: tree_sitter_lib::Node<'a>, source: &'a str) -> Option<&'a str> {
+    let alias_id = clause.child_by_field_name("alias").map(|node| node.id());
+    let mut cursor = clause.walk();
+    if !cursor.goto_first_child() {
+        return None;
+    }
+    loop {
+        let child = cursor.node();
+        if Some(child.id()) != alias_id
+            && matches!(child.kind(), "name" | "qualified_name")
+            && let Ok(text) = child.utf8_text(source.as_bytes())
+        {
+            return Some(text);
+        }
+        if !cursor.goto_next_sibling() {
+            break;
+        }
+    }
+    None
+}
+
+fn join_php_import_path(prefix: &str, name: &str) -> String {
+    let prefix = match prefix.strip_suffix('\\') {
+        Some(rest) => rest,
+        None => prefix,
+    };
+    if prefix.is_empty() {
+        name.to_string()
+    } else if name.is_empty() {
+        prefix.to_string()
+    } else {
+        format!("{prefix}\\{name}")
+    }
+}
+
+fn normalize_php_import_path(text: &str) -> String {
+    let mut s = text.trim();
+    if let Some(rest) = s.strip_prefix("function ") {
+        s = rest.trim_start();
+    } else if let Some(rest) = s.strip_prefix("const ") {
+        s = rest.trim_start();
+    }
+    if let Some(rest) = s.strip_prefix('\\') {
+        s = rest;
+    }
+    if let Some((path, alias)) = s.rsplit_once(" as ") {
+        let alias = alias.trim();
+        if !alias.is_empty() && !alias.contains(['\\', '{', '}', ',', ';', ' ']) {
+            s = path.trim_end();
+        }
+    }
+    s.trim().to_string()
 }
 
 fn collect_csharp_imports(node: tree_sitter_lib::Node, source: &str, imports: &mut Vec<Import>) {
@@ -648,6 +775,57 @@ import java.io.File;
 "#;
         let imports = extract_imports(source, Language::Java);
         assert_eq!(imports.len(), 2);
+    }
+
+    #[test]
+    fn php_imports() {
+        let source = r#"<?php
+use Foo\Bar;
+echo "please use this string";
+"#;
+        let imports = extract_imports(source, Language::Php);
+        assert_eq!(imports.len(), 1);
+        assert_eq!(imports[0].path, "Foo\\Bar");
+    }
+
+    #[test]
+    fn php_imports_group_use() {
+        let source = "<?php\nuse Foo\\{Bar, Baz};\n";
+        let imports = extract_imports(source, Language::Php);
+        let paths: Vec<&str> = imports.iter().map(|i| i.path.as_str()).collect();
+        assert_eq!(paths, vec!["Foo\\Bar", "Foo\\Baz"]);
+    }
+
+    #[test]
+    fn php_imports_leading_slash() {
+        let source = "<?php\nuse \\Foo\\Bar;\n";
+        let imports = extract_imports(source, Language::Php);
+        assert_eq!(imports.len(), 1);
+        assert_eq!(imports[0].path, "Foo\\Bar");
+    }
+
+    #[test]
+    fn php_imports_function_use() {
+        let source = "<?php\nuse function Foo\\Bar;\n";
+        let imports = extract_imports(source, Language::Php);
+        assert_eq!(imports.len(), 1);
+        assert_eq!(imports[0].path, "Foo\\Bar");
+    }
+
+    #[test]
+    fn php_imports_alias() {
+        let source = "<?php\nuse Foo\\Bar as Baz;\n";
+        let imports = extract_imports(source, Language::Php);
+        assert_eq!(imports.len(), 1);
+        assert_eq!(imports[0].path, "Foo\\Bar");
+    }
+
+    #[test]
+    fn php_imports_group_alias() {
+        let source = "<?php\nuse Foo\\{Bar as B, Baz};\n";
+        let imports = extract_imports(source, Language::Php);
+        let paths: Vec<&str> = imports.iter().map(|i| i.path.as_str()).collect();
+        assert_eq!(paths, vec!["Foo\\Bar", "Foo\\Baz"]);
     }
 
     #[test]
