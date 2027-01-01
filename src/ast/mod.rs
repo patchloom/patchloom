@@ -661,6 +661,20 @@ mod tests {
     }
 
     #[test]
+    fn parse_source_hcl() {
+        let source = "module \"vpc\" {\n  source = \"./modules/vpc\"\n}\n";
+        let (tree, _) = parse_source(source, Language::Hcl).expect("should parse HCL source");
+        assert!(!tree.root_node().has_error());
+    }
+
+    #[test]
+    fn parse_source_yaml() {
+        let source = "name: patchloom\nversion: 1\n";
+        let (tree, _) = parse_source(source, Language::Yaml).expect("should parse YAML source");
+        assert!(!tree.root_node().has_error());
+    }
+
+    #[test]
     fn parse_source_unknown_returns_none() {
         let result = parse_source("anything", Language::Unknown);
         assert!(result.is_none());
